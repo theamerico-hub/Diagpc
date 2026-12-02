@@ -11,9 +11,10 @@ Pelo pendrive:
 2. Clique duas vezes em Iniciar-DiagPC.bat e aceite o pedido de administrador.
 3. Escolha o modo:
    [1] Rápido      ~10 min
-   [2] Completo    ~30 min (recomendado)
+   [2] Completo    ~35 min (recomendado)
    [3] Personalizado (tempo e testes à escolha)
    [4] Só diagnóstico ~2 min (logs, SMART e inventário, sem estresse)
+   [5] Só placa de vídeo: "Só VRAM" (~10 min, PASS/FAIL) ou "Completo" (~20 min)
 4. Não use o PC durante o teste. Se for notebook, deixe na tomada.
 5. No final o relatório abre sozinho no navegador. Ele fica em:
    DiagPC\Relatorios\<NOME-DO-PC>_<data>\relatorio.html
@@ -32,6 +33,8 @@ O QUE É TESTADO
 - Estresse de CPU com conferência de cálculos (detecta instabilidade)
 - Memória RAM: padrões de bits na 75% da memória livre no momento
 - SSD/HD: gravação e leitura sem cache, com conferência dos dados e da velocidade
+- Memória de vídeo (VRAM): memtest_vulkan, teste padrão de 5 minutos com PASS/FAIL
+  (se o Vulkan não funcionar, usa um teste pelo navegador)
 - Placa de vídeo: estresse WebGL em tela cheia (Edge/Chrome); detecta travamento do driver
 - CPU e GPU juntos (testa a fonte)
 - SMART: saúde, desgaste, erros e temperatura dos discos

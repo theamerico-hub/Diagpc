@@ -28,10 +28,12 @@ Para usar no pendrive, baixe o repositório (Code > Download ZIP) e clique duas 
 
 | Modo | Tempo | Uso |
 |---|---|---|
-| Rápido | ~10 min | triagem |
-| Completo | ~30 min | "desliga sozinho", "trava" |
+| Rápido | ~10 min | triagem (sem teste de VRAM) |
+| Completo | ~35 min | "desliga sozinho", "trava" |
 | Personalizado | você escolhe | testes longos ou só alguns testes |
 | Só diagnóstico | ~2 min | logs, SMART e inventário, sem estresse |
+| Só placa de vídeo – VRAM | ~10 min | teste da memória de vídeo com resultado PASS/FAIL |
+| Só placa de vídeo – Completo | ~20 min | VRAM + estresse da GPU |
 
 Na interface: botões **Pular etapa** e **Parar** (gera relatório parcial). No console: tecla **P** pula a etapa e **Ctrl+C** interrompe.
 
@@ -41,6 +43,8 @@ Na interface: botões **Pular etapa** e **Parar** (gera relatório parcial). No 
 - **Processador:** estresse em todos os núcleos com conferência dos cálculos (detecta instabilidade)
 - **Memória RAM:** padrões de bits em ~75% da memória livre
 - **SSD/HD:** gravação e leitura sem cache, com conferência dos dados e da velocidade
+- **Memória de vídeo (VRAM):** teste padrão de 5 minutos do memtest_vulkan com resultado **PASS/FAIL**
+  (estilo MATS/MODS); se o Vulkan não funcionar, usa um teste WebGL2 pelo navegador
 - **Placa de vídeo:** estresse WebGL em tela cheia; detecta travamento do driver
 - **CPU + GPU juntos:** testa a fonte
 - **Saúde dos discos em %** (estilo HD Sentinel), com o motivo da redução
@@ -50,6 +54,20 @@ Na interface: botões **Pular etapa** e **Parar** (gera relatório parcial). No 
 
 **Se o PC desligar no meio do teste**, ligue e rode o DiagPC de novo: ele mostra em qual etapa e com
 qual temperatura o PC desligou (ajuda a separar superaquecimento de problema de fonte).
+
+## Teste de VRAM (PASS/FAIL)
+
+Usa o [memtest_vulkan](https://github.com/GpuZelenograd/memtest_vulkan), feito por uma oficina de reparo de
+placas de vídeo. Ele grava e confere padrões na maior parte da VRAM livre e dá o veredito do teste padrão de
+5 minutos. O relatório mostra um quadro **PASS** (verde) ou **FAIL** (vermelho) com a quantidade testada.
+
+- **FAIL:** erros na memória de vídeo, ou a placa travou durante o teste.
+- **INCONCLUSIVO:** o teste foi interrompido antes dos 5 minutos.
+- Só roda em placa dedicada (NVIDIA, AMD, Intel Arc). Vídeo integrado usa a RAM do sistema.
+- O log completo fica em `vram_memtest_vulkan.txt`, na pasta do relatório.
+
+Diferença para o MATS/MODS: eles dão boot fora do Windows e testam 100% da VRAM. Dentro do Windows, o sistema e o
+driver reservam uma parte da memória, então nenhum programa cobre tudo; o relatório mostra a porcentagem testada.
 
 ## Saúde do disco (%)
 
@@ -67,6 +85,8 @@ Erros de CRC (cabo SATA) são avisados à parte e não reduzem a saúde.
 
 - [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) v0.9.4 (MPL-2.0),
   baixado do GitHub oficial na primeira execução, para ler as temperaturas.
+- [memtest_vulkan](https://github.com/GpuZelenograd/memtest_vulkan) v0.5.0 – `ferramentas/memtest_vulkan.exe`
+  (licença zlib, © GpuZelenograd).
 - [smartmontools](https://www.smartmontools.org/) 7.4 – `ferramentas/smartctl.exe` (GPL-2.0, licença em
   `ferramentas/smartmontools-COPYING.txt`; código-fonte em https://github.com/smartmontools/smartmontools).
 

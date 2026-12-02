@@ -27,7 +27,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Rapido', 'Completo', 'Diagnostico', 'Personalizado')]
+    [ValidateSet('Rapido', 'Completo', 'Diagnostico', 'Personalizado', 'PlacaVideo')]
     [string]$Modo,
     [ValidateRange(5, 480)]
     [int]$Minutos,
@@ -35,6 +35,9 @@ param(
     [switch]$SemRAM,
     [switch]$SemDisco,
     [switch]$SemGPU,
+    [switch]$SemVRAM,
+    [ValidateSet('Vram', 'Completo')]
+    [string]$TesteGPU = 'Completo',
     [ValidateRange(1, 365)]
     [int]$DiasLogs = 30,
     [switch]$NaoAbrir,
@@ -43,7 +46,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
-$VersaoDiag = '1.4'
+$VersaoDiag = '1.5'
 
 # ---------------------------------------------------------------------------
 #  Administrador
@@ -383,6 +386,25 @@ public static class DiagDisk {
         }
     }
 }
+public static class DiagProc {
+    private static Process _p;
+    private static List<string> _l = new List<string>();
+    private static object _k = new object();
+    public static void Start(string exe, string dir) {
+        lock (_k) { _l = new List<string>(); }
+        ProcessStartInfo psi = new ProcessStartInfo(exe);
+        psi.UseShellExecute = false; psi.CreateNoWindow = true; psi.WorkingDirectory = dir;
+        psi.RedirectStandardOutput = true; psi.RedirectStandardError = true; psi.RedirectStandardInput = true;
+        _p = new Process(); _p.StartInfo = psi;
+        _p.OutputDataReceived += (s, e) => { if (e.Data != null) lock (_k) { _l.Add(e.Data); } };
+        _p.ErrorDataReceived += (s, e) => { if (e.Data != null) lock (_k) { _l.Add(e.Data); } };
+        _p.Start(); _p.BeginOutputReadLine(); _p.BeginErrorReadLine();
+    }
+    public static string[] Lines() { lock (_k) { return _l.ToArray(); } }
+    public static void Send(string s) { try { _p.StandardInput.WriteLine(s); _p.StandardInput.Flush(); } catch { } }
+    public static bool Exited { get { try { return _p == null || _p.HasExited; } catch { return true; } } }
+    public static int Pid { get { try { return (_p != null && !_p.HasExited) ? _p.Id : 0; } catch { return 0; } } }
+}
 '@
 
 if (-not ('DiagCpu' -as [type])) {
@@ -437,6 +459,109 @@ if(!gl){fail('WebGL indisponivel (driver de video?)');}else{
    o.textContent='DiagPC - teste de placa de video | '+fps.toFixed(0)+' FPS | carga '+n+' | restante '+fmt(rest)+' | Alt+Tab mostra o console';}
   requestAnimationFrame(frame);}
  requestAnimationFrame(frame);}
+</script></body></html>
+'@
+
+$VramHtml = @'
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>DiagPC VRAM iniciando</title>
+<style>html,body{margin:0;height:100%;background:#0b0d10;overflow:hidden;cursor:none;font-family:"Segoe UI",Arial,sans-serif;color:#e6e9ee}
+#c{position:fixed;left:0;top:0;width:8px;height:8px}
+#box{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);text-align:center;width:80%}
+#t{font-size:30px;font-weight:600;margin-bottom:14px}#o{font-size:18px;color:#aab2bd;white-space:pre-line}
+#bar{height:10px;background:#22262d;border-radius:5px;margin-top:22px;overflow:hidden}#bar div{height:100%;width:0;background:#2f6fdb}</style></head>
+<body><canvas id="c"></canvas><div id="box"><div id="t">DiagPC - teste da memória de vídeo (VRAM)</div><div id="o">Iniciando...</div><div id="bar"><div id="b"></div></div></div>
+<script>
+var q=new URLSearchParams(location.search),dur=+(q.get('s')||300),alvoMB=+(q.get('mb')||1024),t0=performance.now();
+var c=document.getElementById('c'),o=document.getElementById('o'),bar=document.getElementById('b'),T=document.getElementById('t');
+var gl=null,pr=null,uT,uS,uP,uW,W=4096,texs=[],fbs=[],buf=null,u32=null,maxTex=0,limite=null;
+var estado='iniciando',passada=0,erros=0,primeiro='',verifMB=0,idx=0,fase='escrita';
+function fmt(s){s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+('0'+(s%60)).slice(-2);}
+function mbAloc(){return Math.round(texs.length*W*W*4/1048576);}
+function info(){return 'mb='+mbAloc()+' alvo='+alvoMB+' passada='+passada+' erros='+erros+' verificado='+Math.round(verifMB);}
+function titulo(st){document.title='DiagPC VRAM '+st+' '+info();}
+function fail(m){estado='falha';titulo('FALHA '+m);T.textContent='FALHA NA MEMÓRIA DE VÍDEO';T.style.color='#ff6b6b';o.textContent=m;}
+function hex(v){return '0x'+('00000000'+(v>>>0).toString(16).toUpperCase()).slice(-8);}
+function fm(h){h^=h>>>16;h=Math.imul(h,0x85ebca6b);h^=h>>>13;h=Math.imul(h,0xc2b2ae35);h^=h>>>16;return h>>>0;}
+function seedDe(p){return Math.imul(p+1,0x9E3779B1)>>>0;}
+var VS='#version 300 es\nvoid main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));gl_Position=vec4(p*2.0-1.0,0.0,1.0);}';
+var FS='#version 300 es\nprecision highp float;precision highp int;\nuniform uint uT;uniform uint uS;uniform uint uP;uniform uint uW;out vec4 o;\n'+
+'uint fm(uint h){h^=h>>16u;h*=0x85ebca6bu;h^=h>>13u;h*=0xc2b2ae35u;h^=h>>16u;return h;}\n'+
+'void main(){uvec2 p=uvec2(gl_FragCoord.xy);uint i=p.y*uW+p.x;uint tx=uT*0x9E3779B9u;uint v;\n'+
+'if(uP==0u)v=fm(i^tx^uS);else if(uP==1u)v=~fm(i^tx^uS);\n'+
+'else if(uP==2u)v=(((i&1u)==0u)?0x55555555u:0xAAAAAAAAu)^(((uS&1u)!=0u)?0xFFFFFFFFu:0u);\n'+
+'else v=1u<<((i+uS)&31u);\n'+
+'o=vec4(float(v&255u),float((v>>8u)&255u),float((v>>16u)&255u),float(v>>24u))/255.0;}';
+function sh(t,s){var x=gl.createShader(t);gl.shaderSource(x,s);gl.compileShader(x);if(!gl.getShaderParameter(x,gl.COMPILE_STATUS))throw new Error('shader: '+gl.getShaderInfoLog(x));return x;}
+function escrever(ti,fb,pat,seed){gl.bindFramebuffer(gl.FRAMEBUFFER,fb);gl.viewport(0,0,W,W);gl.useProgram(pr);
+ gl.uniform1ui(uT,ti);gl.uniform1ui(uS,seed);gl.uniform1ui(uP,pat);gl.uniform1ui(uW,W);gl.drawArrays(gl.TRIANGLES,0,3);}
+function init(){
+ try{
+  gl=c.getContext('webgl2',{antialias:false,depth:false,stencil:false,alpha:true,powerPreference:'high-performance',preserveDrawingBuffer:false});
+  if(!gl){document.title='DiagPC VRAM SEMWEBGL2';o.textContent='WebGL2 indisponível neste navegador/driver.';estado='falha';return;}
+  gl.disable(gl.DITHER);gl.disable(gl.BLEND);
+  W=Math.min(4096,gl.getParameter(gl.MAX_TEXTURE_SIZE));
+  pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,VS));gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,FS));gl.linkProgram(pr);
+  if(!gl.getProgramParameter(pr,gl.LINK_STATUS))throw new Error('link: '+gl.getProgramInfoLog(pr));
+  gl.bindVertexArray(gl.createVertexArray());
+  uT=gl.getUniformLocation(pr,'uT');uS=gl.getUniformLocation(pr,'uS');uP=gl.getUniformLocation(pr,'uP');uW=gl.getUniformLocation(pr,'uW');
+  if(!buf){buf=new Uint8Array(W*W*4);u32=new Uint32Array(buf.buffer);}
+  texs=[];fbs=[];
+  maxTex=(limite!==null)?limite:Math.max(1,Math.floor(alvoMB/(W*W*4/1048576)));
+  estado='alocando';setTimeout(alocar,0);
+ }catch(e){fail(e.message);}
+}
+function alocar(){
+ if(estado!=='alocando')return;
+ var ini=performance.now();
+ while(texs.length<maxTex&&performance.now()-ini<60){
+  var t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA8,W,W);
+  if(gl.getError()!==gl.NO_ERROR){gl.deleteTexture(t);maxTex=texs.length;break;}
+  var f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);
+  if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE){gl.deleteFramebuffer(f);gl.deleteTexture(t);maxTex=texs.length;break;}
+  escrever(texs.length,f,0,12345);gl.finish();
+  if(gl.getError()===gl.OUT_OF_MEMORY){gl.deleteFramebuffer(f);gl.deleteTexture(t);maxTex=texs.length;break;}
+  texs.push(t);fbs.push(f);
+ }
+ titulo('alocando');o.textContent='Reservando memória de vídeo: '+mbAloc()+' de '+alvoMB+' MB';bar.style.width=Math.min(100,texs.length/Math.max(1,maxTex)*100)+'%';
+ if(estado!=='alocando')return;
+ if(texs.length<maxTex){setTimeout(alocar,0);return;}
+ if(!texs.length){fail('não foi possível reservar memória de vídeo');return;}
+ estado='testando';fase='escrita';idx=0;setTimeout(ciclo,0);
+}
+function verificar(ti){
+ gl.bindFramebuffer(gl.FRAMEBUFFER,fbs[ti]);gl.readPixels(0,0,W,W,gl.RGBA,gl.UNSIGNED_BYTE,buf);
+ var pat=passada%4,seed=seedDe(passada),tx=Math.imul(ti,0x9E3779B9)>>>0,n=W*W,e,err=0,i,v;
+ if(pat===0){for(i=0;i<n;i++){e=fm(i^tx^seed);if(u32[i]!==e){err++;if(!primeiro)primeiro='bloco '+ti+' pos '+i+' esperado '+hex(e)+' lido '+hex(u32[i]);}}}
+ else if(pat===1){for(i=0;i<n;i++){e=(~fm(i^tx^seed))>>>0;if(u32[i]!==e){err++;if(!primeiro)primeiro='bloco '+ti+' pos '+i+' esperado '+hex(e)+' lido '+hex(u32[i]);}}}
+ else if(pat===2){var a=(seed&1)?0xAAAAAAAA:0x55555555,b=(seed&1)?0x55555555:0xAAAAAAAA;for(i=0;i<n;i++){e=(i&1)?b:a;if(u32[i]!==e){err++;if(!primeiro)primeiro='bloco '+ti+' pos '+i+' esperado '+hex(e)+' lido '+hex(u32[i]);}}}
+ else{for(i=0;i<n;i++){e=(1<<((i+seed)&31))>>>0;if(u32[i]!==e){err++;if(!primeiro)primeiro='bloco '+ti+' pos '+i+' esperado '+hex(e)+' lido '+hex(u32[i]);}}}
+ erros+=err;verifMB+=W*W*4/1048576;
+}
+function ciclo(){
+ if(estado!=='testando')return;
+ var ini=performance.now();
+ try{
+  if(fase==='escrita'){
+   while(idx<texs.length&&performance.now()-ini<40){escrever(idx,fbs[idx],passada%4,seedDe(passada));idx++;}
+   if(idx>=texs.length){gl.finish();fase='verificacao';idx=0;}
+  }else{
+   verificar(idx);idx++;
+   if(idx>=texs.length){passada++;fase='escrita';idx=0;}
+  }
+  if(gl.isContextLost()){fail('contexto WebGL perdido durante o teste (driver/VRAM travou)');return;}
+ }catch(e){fail(e.message);return;}
+ var rest=dur-(performance.now()-t0)/1000,prog=(fase==='escrita'?idx/texs.length*0.2:0.2+idx/texs.length*0.8);
+ titulo(erros?'ERROS':'testando');
+ bar.style.width=Math.round(prog*100)+'%';bar.style.background=erros?'#c62828':'#2f6fdb';
+ o.textContent='Memória testada: '+mbAloc()+' MB   |   passada '+(passada+1)+' ('+(fase==='escrita'?'gravando':'verificando')+')\n'+
+  (erros?('ERROS ENCONTRADOS: '+erros+'\n'+primeiro):'Erros: 0')+'\nRestante: '+fmt(rest)+'   (Alt+Tab mostra o DiagPC)';
+ setTimeout(ciclo,0);
+}
+c.addEventListener('webglcontextlost',function(e){e.preventDefault();
+ if(estado==='alocando'||estado==='iniciando'){limite=Math.max(1,Math.floor(texs.length*0.7));estado='recuperando';titulo('recuperando');o.textContent='Limite de memória do navegador atingido, ajustando...';}
+ else if(estado!=='falha'){fail('contexto WebGL perdido durante o teste (driver/VRAM travou)');}},false);
+c.addEventListener('webglcontextrestored',function(){if(estado==='recuperando')init();},false);
+init();
 </script></body></html>
 '@
 
@@ -768,7 +893,7 @@ function Read-Sensores {
     }
     # FPS do teste de GPU (lido do título da janela)
     if ($script:GpuAtivo) {
-        $w = Get-Process -Name msedge, chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like 'DiagPC GPU*' } | Select-Object -First 1
+        $w = Get-Process -Name msedge, chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like 'DiagPC*' } | Select-Object -First 1
         if ($w) {
             $script:GpuTitulo = $w.MainWindowTitle
             if ($w.MainWindowTitle -match 'fps=(\d+)') { $s.GpuFps = [double]$Matches[1] }
@@ -875,13 +1000,13 @@ function Find-Navegador {
     return $null
 }
 
-function Start-GpuStress([int]$segundos) {
+function Start-GpuStress([int]$segundos, [string]$pagina = 'gpu', [string]$extra = '') {
     $nav = Find-Navegador
     if (-not $nav) { return $false }
-    $html = Join-Path $env:TEMP 'diagpc_gpu.html'
-    Set-Content -Path $html -Value $GpuHtml -Encoding UTF8
+    $html = Join-Path $env:TEMP "diagpc_$pagina.html"
+    Set-Content -Path $html -Value $(if ($pagina -eq 'vram') { $VramHtml } else { $GpuHtml }) -Encoding UTF8
     $perfil = Join-Path $env:TEMP 'diagpc_navegador'
-    $url = 'file:///' + ($html -replace '\\', '/') + "?s=$segundos"
+    $url = 'file:///' + ($html -replace '\\', '/') + "?s=$segundos$extra"
     $a = @("--kiosk", "`"$url`"", '--edge-kiosk-type=fullscreen', '--no-first-run', '--no-default-browser-check',
         "--user-data-dir=`"$perfil`"", '--ignore-gpu-blocklist', '--force_high_performance_gpu',
         '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
@@ -901,6 +1026,165 @@ function Stop-GpuStress {
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     } catch {}
     $script:GpuAtivo = $false
+}
+
+# ---------------------------------------------------------------------------
+#  Teste de memória de vídeo (VRAM)
+# ---------------------------------------------------------------------------
+function Get-VramInfo {
+    $lista = @()
+    $base = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+    foreach ($k in @(Get-ChildItem $base -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' })) {
+        $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
+        if (-not $p -or -not $p.DriverDesc) { continue }
+        $mem = $p.'HardwareInformation.qwMemorySize'
+        if (-not $mem) {
+            $m2 = $p.'HardwareInformation.MemorySize'
+            if ($m2 -is [byte[]] -and $m2.Length -ge 4) { $mem = [BitConverter]::ToUInt32($m2, 0) } elseif ($m2) { $mem = $m2 }
+        }
+        if ($mem) { $lista += [pscustomobject]@{ Nome = "$($p.DriverDesc)"; MB = [int64]([double]$mem / 1MB) } }
+    }
+    if (-not $lista.Count) {
+        $lista = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{ Nome = "$($_.Name)"; MB = [int64]([double]$_.AdapterRAM / 1MB) } })
+    }
+    $v = $lista | Where-Object { $_.Nome -notmatch 'Microsoft|Remote|Virtual|Basic|Parsec|Citrix' } | Sort-Object MB -Descending | Select-Object -First 1
+    if (-not $v) { return $null }
+    $v | Add-Member -NotePropertyName Dedicada -NotePropertyValue ($v.Nome -match 'NVIDIA|GeForce|Quadro|RTX|GTX|Radeon|AMD|FirePro|Arc' -and $v.Nome -notmatch 'Radeon\(TM\) Graphics$|Vega \d+ Graphics' -and $v.MB -ge 900)
+    return $v
+}
+
+function Get-AlvoVramMB($vi) {
+    $livre = $null
+    if ($script:LHM) {
+        try {
+            foreach ($hw in $script:LHM.Hardware) {
+                if ($hw.HardwareType.ToString() -notlike 'Gpu*') { continue }
+                $hw.Update()
+                $s = $hw.Sensors | Where-Object { $_.Name -eq 'GPU Memory Free' -and $_.Value -gt 0 } | Select-Object -First 1
+                if ($s) { $livre = [double]$s.Value }
+            }
+        } catch {}
+    }
+    if ($livre) { $alvo = [Math]::Min($livre - 256, $vi.MB * 0.9) } else { $alvo = $vi.MB * 0.75 }
+    return [int][Math]::Max(256, $alvo)
+}
+
+function Get-MemtestVulkan {
+    $p = Join-Path $ToolsDir 'memtest_vulkan.exe'
+    if (Test-Path $p) { return $p }
+    try {
+        Write-Host '   Baixando memtest_vulkan (teste de VRAM)...' -ForegroundColor Gray
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri "$RepoRaw/ferramentas/memtest_vulkan.exe" -OutFile $p -UseBasicParsing -TimeoutSec 90 -ErrorAction Stop
+        Unblock-File $p -ErrorAction SilentlyContinue
+        return $p
+    } catch { return $null }
+}
+
+function Stop-MemtestVulkan {
+    try { $id = [DiagProc]::Pid; if ($id -gt 0) { & taskkill.exe /PID $id /T /F 2>&1 | Out-Null } } catch {}
+    Get-Process -Name 'memtest_vulkan*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+
+function Update-Vulkan {
+    $l = @([DiagProc]::Lines())
+    $devs = @($l | Where-Object { $_ -match '^\s*\d+:\s*Bus=' })
+    if (-not $script:VkEscolhido -and $devs.Count -ge 2 -and ((Get-Date) - $script:VkInicio).TotalSeconds -ge 2) {
+        $melhor = $devs | Where-Object { $_ -match 'NVIDIA|GeForce|Quadro|RTX|GTX|Radeon|AMD|Arc' -and $_ -notmatch 'llvmpipe|Microsoft' } | Select-Object -First 1
+        if ($melhor -and $melhor -match '^\s*(\d+):') { [DiagProc]::Send($Matches[1]); Write-SmartLog "memtest_vulkan: escolhido dispositivo $($Matches[1])" }
+        $script:VkEscolhido = $true
+    }
+    $txt = $l -join "`n"
+    if ($txt -match 'Error found|ERRORS FOUND|runtime error|ERROR_DEVICE_LOST' -or [DiagProc]::Exited) { $script:VkFim = $true }
+    $n = @($l | Where-Object { $_ -match 'iteration\. Passed' }).Count
+    $gb = ''; $m = [regex]::Match($txt, 'Standard 5-minute test of.*?([\d\.,]+)\s*GB'); if ($m.Success) { $gb = "$($m.Groups[1].Value)GB " }
+    if (-not $n) { return 'iniciando memtest_vulkan...' }
+    return ('VRAM {0}progresso {1} {2}' -f $gb, $n, $(if ($txt -match 'Error found') { 'ERROS!' } else { 'erros 0' }))
+}
+
+function Get-ResultadoVulkan($vi, [string]$situacao) {
+    $l = @([DiagProc]::Lines()); $txt = $l -join "`n"
+    $its = @($l | Where-Object { $_ -match 'iteration\. Passed' })
+    $gb = $null; $m = [regex]::Match($txt, 'Standard 5-minute test of.*?([\d\.,]+)\s*GB')
+    if ($m.Success) { $gb = Get-Num ($m.Groups[1].Value -replace ',', '.') }
+    $tam = 'tamanho não informado'
+    if ($gb) { $tam = '{0:N1} GB' -f $gb; if ($vi.MB) { $tam += (' (~{0:N0}% de {1:N1} GB)' -f ($gb * 1024 / $vi.MB * 100), ($vi.MB / 1024)) } }
+    $mk = { param($r, $d) [pscustomobject]@{ Resultado = $r; Metodo = 'memtest_vulkan'; Detalhe = $d; Testado = $tam } }
+    $errLine = $l | Where-Object { $_ -match 'Error found' } | Select-Object -First 1
+    if ($errLine -or $txt -match 'ERRORS FOUND') { return (& $mk 'FAIL' ("Erros na memória de vídeo. {0} Testado: {1}." -f "$errLine".Trim(), $tam)) }
+    if ($txt -match 'ERROR_DEVICE_LOST|THEN runtime error') { return (& $mk 'FAIL' "A placa de vídeo travou durante o teste de memória (device lost). Testado: $tam.") }
+    if (-not $its.Count) {
+        $mot = ($l | Where-Object { $_ -match 'error|ERROR|fail|Fail' } | Select-Object -First 2) -join ' '
+        return (& $mk 'INDISPONIVEL' $(if ($mot) { $mot } else { 'sem resposta do memtest_vulkan' }))
+    }
+    if ($txt -match 'Standard 5-minute test PASSed') { return (& $mk 'PASS' ("Nenhum erro no teste padrão de 5 minutos. Testado: {0}." -f $tam)) }
+    return (& $mk 'INCONCLUSIVO' ("Teste interrompido antes dos 5 minutos padrão ({0}); sem erros até ali. Testado: {1}." -f $situacao, $tam))
+}
+
+function Set-ResultadoVram($r) {
+    $script:VramResultado = $r
+    switch ($r.Resultado) {
+        'PASS' { Add-Achado OK 'Memória de vídeo' "VRAM: PASS ($($r.Metodo))" $r.Detalhe }
+        'FAIL' { $script:Flags.VramErros = $true; Add-Achado CRITICO 'Memória de vídeo' "VRAM: FAIL - memória de vídeo com defeito ($($r.Metodo))" $r.Detalhe }
+        default { Add-Achado ATENCAO 'Memória de vídeo' "VRAM: INCONCLUSIVO ($($r.Metodo))" $r.Detalhe }
+    }
+    $cor = @{ PASS = 'Green'; FAIL = 'Red' }[$r.Resultado]; if (-not $cor) { $cor = 'Yellow' }
+    Write-Host ''
+    Write-Host ("   ============  MEMÓRIA DE VÍDEO: {0}  ============" -f $r.Resultado) -ForegroundColor $cor
+}
+
+function Invoke-TesteVram([int]$seg) {
+    $nome = 'Teste de memória de vídeo (VRAM)'
+    $vi = Get-VramInfo
+    if (-not $vi -or -not $vi.Dedicada) {
+        Add-Achado INFO 'Memória de vídeo' 'Teste de VRAM não aplicável: sem placa de vídeo dedicada' 'Vídeo integrado usa a memória RAM do sistema, que já é coberta pelo teste de RAM.'
+        return
+    }
+    $script:Inv['Memória de vídeo'] = '{0:N1} GB ({1})' -f ($vi.MB / 1024), $vi.Nome
+    $vk = Get-MemtestVulkan
+    if ($vk) {
+        $segVk = [Math]::Max(330, $seg)
+        $script:VkFim = $false; $script:VkEscolhido = $false; $script:VkInicio = Get-Date
+        Invoke-Fase -Nome $nome -Segundos $segVk `
+            -Iniciar { Stop-MemtestVulkan; [DiagProc]::Start($vk, (Split-Path $vk)); $script:VkInicio = Get-Date } `
+            -Parar { Stop-MemtestVulkan } `
+            -Status { Update-Vulkan } `
+            -Terminou { $script:VkFim }
+        $sit = $script:Fases[$script:Fases.Count - 1].Situacao
+        $r = Get-ResultadoVulkan $vi $sit
+        try { [DiagProc]::Lines() | Set-Content (Join-Path $script:PastaRel 'vram_memtest_vulkan.txt') -Encoding UTF8 } catch {}
+        if ($r.Resultado -ne 'INDISPONIVEL') { Set-ResultadoVram $r; return }
+        Write-Host "   memtest_vulkan não funcionou neste PC ($($r.Detalhe)). Usando o teste pelo navegador." -ForegroundColor Yellow
+        $seg = [Math]::Min([Math]::Max(180, $seg), 300)
+    }
+    # Reserva: WebGL2 no navegador
+    $alvo = Get-AlvoVramMB $vi
+    $script:okVramNav = $false
+    Invoke-Fase -Nome "$nome - navegador" -Segundos $seg `
+        -Iniciar { $script:okVramNav = Start-GpuStress $seg 'vram' "&mb=$alvo"; if ($script:okVramNav) { Wait-Ms 3000 } } `
+        -Parar { Stop-GpuStress } `
+        -Terminou { (-not $script:okVramNav) -or ("$($script:GpuTitulo)" -match 'FALHA|SEMWEBGL2') } `
+        -Status { $t = "$($script:GpuTitulo)"; if ($t -match 'mb=(\d+).*passada=(\d+).*erros=(\d+)') { 'VRAM {0} MB passada {1} erros {2}' -f $Matches[1], $Matches[2], $Matches[3] } else { 'iniciando...' } }
+    $t = "$($script:GpuTitulo)"
+    $mb = 0; $pas = 0; $er = 0
+    if ($t -match 'mb=(\d+)') { $mb = [int]$Matches[1] }
+    if ($t -match 'passada=(\d+)') { $pas = [int]$Matches[1] }
+    if ($t -match 'erros=(\d+)') { $er = [int]$Matches[1] }
+    $tam = '{0:N1} GB (~{1:N0}% de {2:N1} GB)' -f ($mb / 1024), ($mb / [Math]::Max(1, $vi.MB) * 100), ($vi.MB / 1024)
+    $mk = { param($r, $d) [pscustomobject]@{ Resultado = $r; Metodo = 'navegador WebGL2'; Detalhe = $d; Testado = $tam } }
+    if (-not $script:okVramNav) { Add-Achado INFO 'Memória de vídeo' 'Teste de VRAM não executado: Edge/Chrome não encontrado' ''; return }
+    if ($t -match 'SEMWEBGL2') { Set-ResultadoVram (& $mk 'INCONCLUSIVO' 'WebGL2 indisponível neste driver.'); return }
+    if ($er -gt 0) { Set-ResultadoVram (& $mk 'FAIL' ("{0} erro(s) na memória de vídeo. Testado: {1}." -f $er, $tam)); return }
+    if ($t -match 'FALHA') { $script:Flags.GpuFalhou = $true; Set-ResultadoVram (& $mk 'FAIL' ("A placa de vídeo travou durante o teste de memória. {0}" -f ($t -replace '^DiagPC VRAM ', ''))); return }
+    if ($pas -ge 1) { Set-ResultadoVram (& $mk 'PASS' ("Nenhum erro em {0} passada(s). Testado: {1}. Cobertura menor que a do memtest_vulkan." -f $pas, $tam)); return }
+    Set-ResultadoVram (& $mk 'INCONCLUSIVO' "O teste não completou nenhuma passada. Testado: $tam.")
+}
+
+function Get-HtmlVram {
+    $r = $script:VramResultado
+    if (-not $r) { return '' }
+    $cls = @{ PASS = 'ok'; FAIL = 'crit' }[$r.Resultado]; if (-not $cls) { $cls = 'aten' }
+    return ("<div class='pf {0}'><span>MEMÓRIA DE VÍDEO (VRAM)</span><b>{1}</b></div><div class='det' style='margin:-10px 0 16px'>{2} &middot; método: {3}</div>" -f $cls, $r.Resultado, (HtmlEnc $r.Detalhe), (HtmlEnc $r.Metodo))
 }
 
 # ---------------------------------------------------------------------------
@@ -1574,6 +1858,7 @@ function Get-Conclusoes {
     if ($F.RamErros -or $F.BsodRam) { $C.Add('MEMÓRIA RAM suspeita: teste um pente por vez, limpe os contatos (borracha), desative XMP/DOCP na BIOS. Para confirmar, use MemTest86 em pendrive.') }
     if ($F.DiscoErros -or $F.SmartRuim -or $F.BsodDisco) { $C.Add('SSD/HD com problema: faça BACKUP imediatamente e substitua. Em SATA, troque o cabo antes de condenar o disco.') }
     elseif ($F.DiscoAvisos) { $C.Add('Avisos de disco nos logs (resets/retentativas) explicam travamentos de alguns segundos: cabo SATA, firmware do SSD, modo AHCI e saúde do disco.') }
+    if ($F.VramErros) { $C.Add('MEMÓRIA DE VÍDEO (VRAM) com defeito - FAIL: chip de memória, solda (reballing/troca de chip), superaquecimento das memórias ou overclock de memória. Sintomas típicos: artefatos, tela preta, travamento em jogos, erro 43.') }
     if ($F.Tdr -or $F.BsodGpu -or $F.GpuFalhou) { $C.Add('PLACA DE VÍDEO/driver: reinstale o driver limpo (DDU + driver novo do site). Se continuar com temperatura normal, suspeite da GPU ou da fonte.') }
     if ($F.CpuErros -or $F.WheaFatal -or $F.BsodHw) { $C.Add('INSTABILIDADE de hardware: remova overclock/undervolt, restaure padrões da BIOS (e atualize a BIOS). Persistindo: CPU, placa-mãe ou fonte.') }
     if ($quente -or $F.Throttle -or $F.CpuMorno -or $F.GpuMorno -or $F.ThrottleLog) { $C.Add('REFRIGERAÇÃO: limpeza de poeira, pasta térmica nova, conferir se todas as ventoinhas giram (e o fluxo de ar do gabinete).') }
@@ -1659,12 +1944,15 @@ ul.conc li{margin:6px 0;background:#fff;padding:10px 12px;border-radius:8px;list
 ul.conc{padding:0}
 .graf{width:100%;background:#fff;border-radius:8px}
 .leg span{margin-right:16px;font-size:13px}.leg i{display:inline-block;width:14px;height:4px;margin-right:5px;vertical-align:middle}
+.pf{display:flex;justify-content:space-between;align-items:center;padding:14px 20px;border-radius:10px;margin:0 0 14px;color:#fff;font-weight:600}
+.pf b{font-size:28px;letter-spacing:2px}.pf.ok{background:#2e7d32}.pf.crit{background:#c62828}.pf.aten{background:#e08a00}
 .barra{height:8px;background:#e6e9ee;border-radius:4px;margin:2px 0 4px;overflow:hidden}.barra div{height:100%}
 .nota{font-size:12px;color:#6b7480;margin-top:24px}
 </style></head><body><div class="box">
 <h1>Relatório DiagPC</h1>
 <div class="sub">$(HtmlEnc $script:Inv['Computador']) &middot; $(Get-Date -Format 'dd/MM/yyyy HH:mm') &middot; duração $dur &middot; modo $(HtmlEnc $Modo)</div>
 <div class="ver $vcls">$(HtmlEnc $veredito)</div>
+$(Get-HtmlVram)
 <h2>Conclusão / prováveis causas</h2><ul class="conc">
 "@)
     foreach ($c in $script:Conclusoes) { [void]$sb.Append("<li>$(HtmlEnc $c)</li>") }
@@ -1785,17 +2073,25 @@ function Read-MenuConsole {
     if (-not $script:Modo) {
         Write-Host '   Escolha o modo:' -ForegroundColor White
         Write-Host '   [1] Rápido       ~10 min  (triagem)'
-        Write-Host '   [2] Completo     ~30 min  (recomendado para "desliga sozinho" / "trava")'
+        Write-Host '   [2] Completo     ~35 min  (recomendado para "desliga sozinho" / "trava")'
         Write-Host '   [3] Personalizado         (você escolhe tempo e testes)'
         Write-Host '   [4] Só diagnóstico ~2 min (logs, SMART, inventário - sem estresse)'
+        Write-Host '   [5] Só placa de vídeo     (VRAM ou estresse completo da GPU)'
         Write-Host ''
         $op = Read-Host '   Opção [2]'
         switch ($op) {
             '1' { $script:Modo = 'Rapido' }
             '3' { $script:Modo = 'Personalizado' }
             '4' { $script:Modo = 'Diagnostico' }
+            '5' { $script:Modo = 'PlacaVideo' }
             default { $script:Modo = 'Completo' }
         }
+    }
+    if ($script:Modo -eq 'PlacaVideo' -and -not $script:ParamsOriginais.ContainsKey('TesteGPU')) {
+        Write-Host '   [1] Só memória de vídeo (VRAM)      ~10 min  (PASS/FAIL)'
+        Write-Host '   [2] Completo: estresse + VRAM       ~20 min'
+        $o = Read-Host '   Opção [2]'
+        $script:TesteGPU = $(if ($o -eq '1') { 'Vram' } else { 'Completo' })
     }
     if ($script:Modo -eq 'Personalizado') {
         if (-not $script:Minutos) {
@@ -1804,6 +2100,7 @@ function Read-MenuConsole {
         }
         if (-not $script:ParamsOriginais.ContainsKey('SemRAM')) { $script:SemRAM = [switch](-not (Read-SimNao 'Testar memória RAM?')) }
         if (-not $script:ParamsOriginais.ContainsKey('SemCPU')) { $script:SemCPU = [switch](-not (Read-SimNao 'Estresse do processador?')) }
+        if (-not $script:ParamsOriginais.ContainsKey('SemVRAM')) { $script:SemVRAM = [switch](-not (Read-SimNao 'Testar memória de vídeo (VRAM)?')) }
         if (-not $script:ParamsOriginais.ContainsKey('SemGPU')) { $script:SemGPU = [switch](-not (Read-SimNao 'Estresse da placa de vídeo?')) }
         if (-not $script:ParamsOriginais.ContainsKey('SemDisco')) { $script:SemDisco = [switch](-not (Read-SimNao 'Teste de gravação/leitura do SSD/HD?')) }
     }
@@ -1814,28 +2111,35 @@ function Initialize-Plano {
     $min = $script:MinutosEscolhido
     if (-not $min) { $min = $script:Minutos }
     switch ($script:Modo) {
-        'Rapido' { if (-not $min) { $min = 10 }; $script:tamDiscoMB = 1024 }
-        'Completo' { if (-not $min) { $min = 30 }; $script:tamDiscoMB = 4096 }
-        'Diagnostico' { $min = 2; $script:SemCPU = $true; $script:SemRAM = $true; $script:SemDisco = $true; $script:SemGPU = $true }
+        'Rapido' { if (-not $min) { $min = 10 }; $script:tamDiscoMB = 1024; $script:SemVRAM = $true }
+        'Completo' { if (-not $min) { $min = 35 }; $script:tamDiscoMB = 4096 }
+        'Diagnostico' { $min = 2; $script:SemCPU = $true; $script:SemRAM = $true; $script:SemDisco = $true; $script:SemGPU = $true; $script:SemVRAM = $true }
+        'PlacaVideo' {
+            if (-not $min) { $min = $(if ($script:TesteGPU -eq 'Vram') { 10 } else { 20 }) }
+            $script:SemCPU = $true; $script:SemRAM = $true; $script:SemDisco = $true; $script:SemVRAM = $false
+            $script:SemGPU = ($script:TesteGPU -eq 'Vram')
+        }
         'Personalizado' { if (-not $min) { $min = 45 }; $script:tamDiscoMB = [Math]::Min(8192, [Math]::Max(1024, $min * 100)) }
     }
     $script:MinutosPlano = $min
-    $tempoFixo = 30 + 90 + $(if ($script:SemDisco) { 0 } else { [int]($script:tamDiscoMB / 30) })
+    $tempoFixo = 30 + $(if ($script:Modo -eq 'PlacaVideo') { 60 } else { 90 }) + $(if ($script:SemDisco) { 0 } else { [int]($script:tamDiscoMB / 30) })
     $orcamento = [Math]::Max(240, $min * 60 - $tempoFixo)
     $script:pesos = [ordered]@{}
-    if (-not $script:SemRAM) { $script:pesos.RAM = 0.30 }
-    if (-not $script:SemCPU) { $script:pesos.CPU = 0.25 }
-    if (-not $script:SemGPU) { $script:pesos.GPU = 0.25 }
-    if (-not $script:SemCPU -and -not $script:SemGPU) { $script:pesos.Combo = 0.20 }
+    if (-not $script:SemRAM) { $script:pesos.RAM = 0.25 }
+    if (-not $script:SemCPU) { $script:pesos.CPU = 0.20 }
+    if (-not $script:SemVRAM) { $script:pesos.VRAM = 0.22 }
+    if (-not $script:SemGPU) { $script:pesos.GPU = 0.18 }
+    if (-not $script:SemCPU -and -not $script:SemGPU) { $script:pesos.Combo = 0.15 }
     $somaPesos = ($script:pesos.Values | Measure-Object -Sum).Sum
     $script:tempos = @{}
     foreach ($k in $script:pesos.Keys) { $script:tempos[$k] = [int]($orcamento * $script:pesos[$k] / $somaPesos) }
+    if ($script:tempos.ContainsKey('VRAM') -and $script:tempos.VRAM -lt 330) { $script:tempos.VRAM = 330 }
 
     $planos = @()
     if (-not $script:SemDisco) { $planos += "SSD/HD ($($script:tamDiscoMB) MB)" }
-    foreach ($k in $script:pesos.Keys) { $planos += '{0} {1}' -f @{ RAM = 'RAM'; CPU = 'CPU'; GPU = 'GPU'; Combo = 'CPU+GPU' }[$k], (Format-Duracao $script:tempos[$k]) }
+    foreach ($k in $script:pesos.Keys) { $planos += '{0} {1}' -f @{ RAM = 'RAM'; CPU = 'CPU'; VRAM = 'VRAM'; GPU = 'GPU'; Combo = 'CPU+GPU' }[$k], (Format-Duracao $script:tempos[$k]) }
     Write-Host ''
-    Write-Host "   Modo: $($script:Modo)  |  Testes: $(if ($planos) { $planos -join ', ' } else { 'nenhum estresse' })" -ForegroundColor White
+    Write-Host "   Modo: $($script:Modo)$(if ($script:Modo -eq 'PlacaVideo') { " ($($script:TesteGPU))" })  |  Testes: $(if ($planos) { $planos -join ', ' } else { 'nenhum estresse' })" -ForegroundColor White
     Write-Host '   Feche os programas abertos. Não use o PC durante o teste. Notebook: deixe na TOMADA.' -ForegroundColor Yellow
     Write-Host '   Se o PC desligar sozinho no meio do teste, ligue e rode o DiagPC de novo: ele vai registrar isso.' -ForegroundColor Yellow
     Write-Host ''
@@ -1865,6 +2169,7 @@ function Reset-Estado {
     $script:EhNotebook = $false; $script:FonteTempCpu = ''; $script:SemAcpi = $false
     $script:PularSolicitado = $false; $script:CancelarSolicitado = $false
     $script:Modulos = $null; $script:Gpus = $null
+    $script:VramResultado = $null; $script:VkFim = $false; $script:okVramNav = $false
 }
 
 function Test-Cancelado { if ($script:CancelarSolicitado) { throw 'Teste interrompido pelo usuário' } }
@@ -1889,7 +2194,7 @@ function Start-Diagnostico {
     Initialize-Plano
     $nThreads = [Environment]::ProcessorCount
     $tamDiscoMB = $script:tamDiscoMB; $tempos = $script:tempos; $pesos = $script:pesos
-    $Modo = $script:Modo; $SemCPU = $script:SemCPU; $SemRAM = $script:SemRAM; $SemGPU = $script:SemGPU; $SemDisco = $script:SemDisco
+    $Modo = $script:Modo; $SemCPU = $script:SemCPU; $SemRAM = $script:SemRAM; $SemGPU = $script:SemGPU; $SemDisco = $script:SemDisco; $SemVRAM = $script:SemVRAM
     $DiasLogs = $script:DiasLogs
     try {
         Test-ExecucaoAnterior
@@ -1916,7 +2221,7 @@ function Start-Diagnostico {
         Test-Cancelado
         Invoke-Seguro 'Informações do computador' { Get-Inventario }
         Invoke-Seguro 'Logs do Windows' { Get-AnaliseEventos }
-        Invoke-Seguro 'Saúde dos discos' { Get-SaudeArmazenamento }
+        if ($Modo -ne 'PlacaVideo') { Invoke-Seguro 'Saúde dos discos' { Get-SaudeArmazenamento } }
         Test-Cancelado
         $script:InicioTestes = Get-Date
 
@@ -2016,6 +2321,10 @@ function Start-Diagnostico {
         }
 
         Test-Cancelado
+        # --- VRAM ---
+        if (-not $SemVRAM) { Invoke-Seguro 'Teste de VRAM' { Invoke-TesteVram $tempos.VRAM } }
+
+        Test-Cancelado
         # --- GPU ---
         if (-not $SemGPU) {
             $okGpu = $false
@@ -2078,6 +2387,7 @@ function Start-Diagnostico {
         try { [DiagMem]::Free() } catch {}
         try { [DiagDisk]::Stop() } catch {}
         try { Stop-GpuStress } catch {}
+        try { Stop-MemtestVulkan } catch {}
         try { [DiagSys]::ManterAcordado($false) } catch {}
         try { if ($script:LHM) { $script:LHM.Close() } } catch {}
         if (-not $script:Concluido) { Add-Achado INFO 'Execução' $(if ($script:CancelarSolicitado) { 'Teste interrompido pelo usuário - relatório parcial' } else { 'Teste interrompido antes do fim - relatório parcial' }) '' }
@@ -2183,7 +2493,7 @@ function Show-Gui {
 
     $f = New-Object Windows.Forms.Form
     $f.Text = "DiagPC v$VersaoDiag - feito por Danilo Américo"
-    $f.ClientSize = New-Object Drawing.Size(1000, 680)
+    $f.ClientSize = New-Object Drawing.Size(1000, 740)
     $f.StartPosition = 'CenterScreen'
     $f.FormBorderStyle = 'FixedSingle'
     $f.MaximizeBox = $false
@@ -2204,46 +2514,55 @@ function Show-Gui {
     $f.Controls.AddRange(@($tit, $sub, $ver, $pcl))
 
     # Configuração
-    $cfg = New-Ctl 'Panel' '' 20 92 300 568
+    $cfg = New-Ctl 'Panel' '' 20 92 300 628
     $cfg.BackColor = $painel
     $f.Controls.Add($cfg)
-    $l = New-Ctl 'Label' 'MODO' 16 12 260 20; $l.ForeColor = Get-CorGui 'DarkGray'; $l.Font = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold); $cfg.Controls.Add($l)
+    $negrito = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold)
+    $l = New-Ctl 'Label' 'MODO' 16 12 260 20; $l.ForeColor = Get-CorGui 'DarkGray'; $l.Font = $negrito; $cfg.Controls.Add($l)
     $G.rbR = New-Ctl 'RadioButton' 'Rápido  (~10 min)' 18 36 260 24
-    $G.rbC = New-Ctl 'RadioButton' 'Completo  (~30 min, recomendado)' 18 62 270 24
-    $G.rbP = New-Ctl 'RadioButton' 'Personalizado' 18 88 260 24
-    $G.rbD = New-Ctl 'RadioButton' 'Só diagnóstico  (~2 min, sem estresse)' 18 114 275 24
+    $G.rbC = New-Ctl 'RadioButton' 'Completo  (~35 min, recomendado)' 18 60 270 24
+    $G.rbP = New-Ctl 'RadioButton' 'Personalizado' 18 84 260 24
+    $G.rbD = New-Ctl 'RadioButton' 'Só diagnóstico  (~2 min, sem estresse)' 18 108 275 24
+    $G.rbV = New-Ctl 'RadioButton' 'Só placa de vídeo' 18 132 260 24
     $G.rbC.Checked = $true
-    $cfg.Controls.AddRange(@($G.rbR, $G.rbC, $G.rbP, $G.rbD))
+    $cfg.Controls.AddRange(@($G.rbR, $G.rbC, $G.rbP, $G.rbD, $G.rbV))
+    $G.pV = New-Ctl 'Panel' '' 38 156 255 50
+    $G.rbVv = New-Ctl 'RadioButton' 'Só memória de vídeo (VRAM)' 0 0 250 24
+    $G.rbVc = New-Ctl 'RadioButton' 'Completo (estresse + VRAM)' 0 24 250 24
+    $G.rbVc.Checked = $true
+    $G.pV.Controls.AddRange(@($G.rbVv, $G.rbVc))
+    $cfg.Controls.Add($G.pV)
 
-    $l = New-Ctl 'Label' 'TESTES' 16 152 260 20; $l.ForeColor = Get-CorGui 'DarkGray'; $l.Font = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold); $cfg.Controls.Add($l)
-    $G.ckRam = New-Ctl 'CheckBox' 'Memória RAM' 18 176 260 24
-    $G.ckCpu = New-Ctl 'CheckBox' 'Processador (estresse)' 18 202 260 24
-    $G.ckGpu = New-Ctl 'CheckBox' 'Placa de vídeo (estresse)' 18 228 260 24
-    $G.ckDisco = New-Ctl 'CheckBox' 'SSD/HD (gravação e leitura)' 18 254 260 24
-    $cfg.Controls.AddRange(@($G.ckRam, $G.ckCpu, $G.ckGpu, $G.ckDisco))
+    $l = New-Ctl 'Label' 'TESTES' 16 214 260 20; $l.ForeColor = Get-CorGui 'DarkGray'; $l.Font = $negrito; $cfg.Controls.Add($l)
+    $G.ckRam = New-Ctl 'CheckBox' 'Memória RAM' 18 238 260 24
+    $G.ckCpu = New-Ctl 'CheckBox' 'Processador (estresse)' 18 262 260 24
+    $G.ckVram = New-Ctl 'CheckBox' 'Memória de vídeo (VRAM)' 18 286 260 24
+    $G.ckGpu = New-Ctl 'CheckBox' 'Placa de vídeo (estresse)' 18 310 260 24
+    $G.ckDisco = New-Ctl 'CheckBox' 'SSD/HD (gravação e leitura)' 18 334 260 24
+    $cfg.Controls.AddRange(@($G.ckRam, $G.ckCpu, $G.ckVram, $G.ckGpu, $G.ckDisco))
 
-    $l = New-Ctl 'Label' 'Duração (min)' 18 292 120 22; $cfg.Controls.Add($l)
-    $G.nMin = New-Ctl 'NumericUpDown' '' 180 290 90 24
+    $l = New-Ctl 'Label' 'Duração (min)' 18 374 120 22; $cfg.Controls.Add($l)
+    $G.nMin = New-Ctl 'NumericUpDown' '' 180 372 90 24
     $G.nMin.Minimum = 5; $G.nMin.Maximum = 480; $G.nMin.Value = 30
-    $l2 = New-Ctl 'Label' 'Logs analisados (dias)' 18 324 150 22; $cfg.Controls.Add($l2)
-    $G.nDias = New-Ctl 'NumericUpDown' '' 180 322 90 24
+    $l2 = New-Ctl 'Label' 'Logs analisados (dias)' 18 404 150 22; $cfg.Controls.Add($l2)
+    $G.nDias = New-Ctl 'NumericUpDown' '' 180 402 90 24
     $G.nDias.Minimum = 1; $G.nDias.Maximum = 365; $G.nDias.Value = $script:DiasLogs
     $cfg.Controls.AddRange(@($G.nMin, $G.nDias))
 
-    $G.btnIni = New-Ctl 'Button' 'INICIAR TESTE' 16 372 268 48
+    $G.btnIni = New-Ctl 'Button' 'INICIAR TESTE' 16 440 268 48
     $G.btnIni.FlatStyle = 'Flat'; $G.btnIni.BackColor = $azul; $G.btnIni.ForeColor = [Drawing.Color]::White
     $G.btnIni.FlatAppearance.BorderSize = 0; $G.btnIni.Font = New-Object Drawing.Font('Segoe UI Semibold', 12)
-    $G.btnPular = New-Ctl 'Button' 'Pular etapa' 16 430 130 34
-    $G.btnParar = New-Ctl 'Button' 'Parar' 154 430 130 34
-    $G.btnRel = New-Ctl 'Button' 'Abrir relatório' 16 474 130 34
-    $G.btnPasta = New-Ctl 'Button' 'Abrir pasta' 154 474 130 34
+    $G.btnPular = New-Ctl 'Button' 'Pular etapa' 16 498 130 34
+    $G.btnParar = New-Ctl 'Button' 'Parar' 154 498 130 34
+    $G.btnRel = New-Ctl 'Button' 'Abrir relatório' 16 540 130 34
+    $G.btnPasta = New-Ctl 'Button' 'Abrir pasta' 154 540 130 34
     foreach ($b in $G.btnPular, $G.btnParar, $G.btnRel, $G.btnPasta) {
         $b.FlatStyle = 'Flat'; $b.BackColor = [Drawing.Color]::FromArgb(44, 48, 58); $b.ForeColor = [Drawing.Color]::White
         $b.FlatAppearance.BorderColor = [Drawing.Color]::FromArgb(60, 65, 78); $b.Enabled = $false
     }
     $G.btnPasta.Enabled = $true
     $cfg.Controls.AddRange(@($G.btnIni, $G.btnPular, $G.btnParar, $G.btnRel, $G.btnPasta))
-    $dica = New-Ctl 'Label' 'Feche os programas e não use o PC durante o teste. Notebook: deixe na tomada. Se o PC desligar sozinho, ligue e rode de novo: o DiagPC registra em que etapa foi.' 16 516 270 48
+    $dica = New-Ctl 'Label' 'Feche os programas e não use o PC durante o teste. Notebook: deixe na tomada. Se o PC desligar sozinho, ligue e rode de novo: o DiagPC registra em que etapa foi.' 16 582 270 44
     $dica.ForeColor = Get-CorGui 'DarkGray'; $dica.Font = New-Object Drawing.Font('Segoe UI', 8)
     $cfg.Controls.Add($dica)
 
@@ -2257,22 +2576,30 @@ function Show-Gui {
     $G.etapa.Font = New-Object Drawing.Font('Segoe UI Semibold', 11); $G.etapa.ForeColor = [Drawing.Color]::White
     $G.resta = New-Ctl 'Label' '' 340 240 640 22
     $G.prog = New-Ctl 'ProgressBar' '' 340 266 640 10
-    $G.log = New-Ctl 'RichTextBox' '' 340 288 640 372
+    $G.log = New-Ctl 'RichTextBox' '' 340 288 640 432
     $G.log.ReadOnly = $true; $G.log.BorderStyle = 'None'; $G.log.BackColor = [Drawing.Color]::FromArgb(18, 20, 24)
     $G.log.ForeColor = Get-CorGui 'Gray'; $G.log.Font = $G.fonteLog; $G.log.DetectUrls = $false
     $f.Controls.AddRange(@($G.etapa, $G.resta, $G.prog, $G.log))
 
     $atualizar = {
         $G = $script:G
-        $pers = $G.rbP.Checked
-        foreach ($c in $G.ckRam, $G.ckCpu, $G.ckGpu, $G.ckDisco) { $c.Enabled = $pers }
-        $G.nMin.Enabled = $pers
-        if ($G.rbD.Checked) { foreach ($c in $G.ckRam, $G.ckCpu, $G.ckGpu, $G.ckDisco) { $c.Checked = $false } }
-        elseif (-not $pers) { foreach ($c in $G.ckRam, $G.ckCpu, $G.ckGpu, $G.ckDisco) { $c.Checked = $true } }
-        if ($G.rbR.Checked) { $G.nMin.Value = 10 } elseif ($G.rbC.Checked) { $G.nMin.Value = 30 } elseif ($G.rbD.Checked) { $G.nMin.Value = 5 } elseif ($G.nMin.Value -lt 15) { $G.nMin.Value = 45 }
+        $pers = $G.rbP.Checked; $gpu = $G.rbV.Checked
+        $todos = @($G.ckRam, $G.ckCpu, $G.ckVram, $G.ckGpu, $G.ckDisco)
+        foreach ($c in $todos) { $c.Enabled = $pers }
+        $G.pV.Enabled = $gpu
+        $G.nMin.Enabled = $pers -or $gpu
+        if ($G.rbD.Checked) { foreach ($c in $todos) { $c.Checked = $false }; $G.nMin.Value = 5 }
+        elseif ($G.rbR.Checked) { foreach ($c in $todos) { $c.Checked = $true }; $G.ckVram.Checked = $false; $G.nMin.Value = 10 }
+        elseif ($G.rbC.Checked) { foreach ($c in $todos) { $c.Checked = $true }; $G.nMin.Value = 35 }
+        elseif ($gpu) {
+            foreach ($c in $G.ckRam, $G.ckCpu, $G.ckDisco) { $c.Checked = $false }
+            $G.ckVram.Checked = $true; $G.ckGpu.Checked = $G.rbVc.Checked
+            $G.nMin.Value = $(if ($G.rbVv.Checked) { 10 } else { 20 })
+        }
+        elseif ($G.nMin.Value -lt 15) { $G.nMin.Value = 45 }
     }
     $G.atualizar = $atualizar
-    foreach ($rb in $G.rbR, $G.rbC, $G.rbP, $G.rbD) { $rb.Add_CheckedChanged($atualizar) }
+    foreach ($rb in $G.rbR, $G.rbC, $G.rbP, $G.rbD, $G.rbV, $G.rbVv, $G.rbVc) { $rb.Add_CheckedChanged($atualizar) }
     & $atualizar
 
     $G.btnPular.Add_Click({ $script:PularSolicitado = $true; Add-GuiLog '   Pulando etapa...' 'Yellow' })
@@ -2285,13 +2612,15 @@ function Show-Gui {
 
     $G.btnIni.Add_Click({
             $G = $script:G
-            $script:Modo = $(if ($G.rbR.Checked) { 'Rapido' } elseif ($G.rbC.Checked) { 'Completo' } elseif ($G.rbP.Checked) { 'Personalizado' } else { 'Diagnostico' })
+            $script:Modo = $(if ($G.rbR.Checked) { 'Rapido' } elseif ($G.rbC.Checked) { 'Completo' } elseif ($G.rbP.Checked) { 'Personalizado' } elseif ($G.rbV.Checked) { 'PlacaVideo' } else { 'Diagnostico' })
+            $script:TesteGPU = $(if ($G.rbVv.Checked) { 'Vram' } else { 'Completo' })
+            $script:SemVRAM = -not $G.ckVram.Checked
             $script:MinutosEscolhido = [int]$G.nMin.Value
             $script:SemRAM = -not $G.ckRam.Checked; $script:SemCPU = -not $G.ckCpu.Checked
             $script:SemGPU = -not $G.ckGpu.Checked; $script:SemDisco = -not $G.ckDisco.Checked
             $script:DiasLogs = [int]$G.nDias.Value
             $script:NaoAbrir = $true
-            foreach ($c in $G.rbR, $G.rbC, $G.rbP, $G.rbD, $G.ckRam, $G.ckCpu, $G.ckGpu, $G.ckDisco, $G.nMin, $G.nDias, $G.btnIni, $G.btnRel) { $c.Enabled = $false }
+            foreach ($c in $G.rbR, $G.rbC, $G.rbP, $G.rbD, $G.rbV, $G.pV, $G.ckRam, $G.ckCpu, $G.ckVram, $G.ckGpu, $G.ckDisco, $G.nMin, $G.nDias, $G.btnIni, $G.btnRel) { $c.Enabled = $false }
             $G.btnPular.Enabled = $true; $G.btnParar.Enabled = $true
             $G.log.Clear(); $G.prog.Value = 0
             $script:Rodando = $true
@@ -2300,7 +2629,7 @@ function Show-Gui {
             finally {
                 $script:Rodando = $false
                 $G.btnPular.Enabled = $false; $G.btnParar.Enabled = $false
-                foreach ($c in $G.rbR, $G.rbC, $G.rbP, $G.rbD, $G.nDias, $G.btnIni) { $c.Enabled = $true }
+                foreach ($c in $G.rbR, $G.rbC, $G.rbP, $G.rbD, $G.rbV, $G.nDias, $G.btnIni) { $c.Enabled = $true }
                 & $G.atualizar
                 $G.btnIni.Text = 'NOVO TESTE'
                 $G.prog.Value = 100
@@ -2308,7 +2637,7 @@ function Show-Gui {
                     $G.btnRel.Enabled = $true
                     $G.etapa.Text = 'Concluído - ' + $script:Veredito
                     $G.etapa.ForeColor = Get-CorGui $(switch ($script:VereditoCls) { 'crit' { 'Red' } 'aten' { 'Yellow' } default { 'Green' } })
-                    $G.resta.Text = $script:ArqHtml
+                    $G.resta.Text = $(if ($script:VramResultado) { "Memória de vídeo: $($script:VramResultado.Resultado)    |    " } else { '' }) + $script:ArqHtml
                     Start-Process $script:ArqHtml
                 }
                 if ($script:FecharAoTerminar) { $script:G.f.Close() }

@@ -23,6 +23,11 @@
         Write-Host "  Falha no download: $($_.Exception.Message)" -ForegroundColor Red
         return
     }
+    $mv = Join-Path $tools 'memtest_vulkan.exe'
+    if (-not (Test-Path $mv)) {
+        try { Invoke-WebRequest "$raw/ferramentas/memtest_vulkan.exe" -OutFile $mv -UseBasicParsing -ErrorAction Stop }
+        catch { Write-Host '  Aviso: memtest_vulkan nao baixado (teste de VRAM usara o navegador).' -ForegroundColor Yellow }
+    }
     $sc = Join-Path $tools 'smartctl.exe'
     if (-not (Test-Path $sc)) {
         try { Invoke-WebRequest "$raw/ferramentas/smartctl.exe" -OutFile $sc -UseBasicParsing -ErrorAction Stop }
