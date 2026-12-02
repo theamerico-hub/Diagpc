@@ -5,6 +5,12 @@
     $ProgressPreference = 'SilentlyContinue'
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $raw = 'https://raw.githubusercontent.com/theamerico-hub/Diagpc/main'
+    # usa o commit mais recente (endereco fixo, sem cache antigo do GitHub)
+    try {
+        $sha = Invoke-RestMethod -Uri 'https://api.github.com/repos/theamerico-hub/Diagpc/commits/main' -Headers @{ Accept = 'application/vnd.github.sha'; 'User-Agent' = 'DiagPC' } -TimeoutSec 15 -ErrorAction Stop
+        $sha = "$sha".Trim()
+        if ($sha -match '^[0-9a-f]{40}$') { $raw = "https://raw.githubusercontent.com/theamerico-hub/Diagpc/$sha" }
+    } catch {}
     $dir = Join-Path $env:SystemDrive 'DiagPC'
     $tools = Join-Path $dir 'ferramentas'
 
