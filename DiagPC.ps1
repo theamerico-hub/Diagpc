@@ -27,17 +27,18 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Rapido', 'Completo', 'Diagnostico', 'Personalizado', 'PlacaVideo')]
+    [ValidateSet('Rapido', 'Completo', 'Diagnostico', 'Personalizado', 'PlacaVideo', 'Vigia')]
     [string]$Modo,
-    [ValidateRange(5, 480)]
+    [ValidateRange(2, 1440)]
     [int]$Minutos,
     [switch]$SemCPU,
     [switch]$SemRAM,
     [switch]$SemDisco,
     [switch]$SemGPU,
     [switch]$SemVRAM,
-    [ValidateSet('Vram', 'Completo')]
+    [ValidateSet('Vram', 'Gradual', 'Completo')]
     [string]$TesteGPU = 'Completo',
+    [string[]]$Extras,
     [ValidateRange(1, 365)]
     [int]$DiasLogs = 30,
     [switch]$NaoAbrir,
@@ -46,7 +47,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
-$VersaoDiag = '1.7'
+$VersaoDiag = '2.0'
 
 # ---------------------------------------------------------------------------
 #  Administrador
@@ -306,6 +307,8 @@ public static class DiagDisk {
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool ReadFile(SafeFileHandle h, IntPtr buf, uint n, out uint read, IntPtr ov);
     [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFilePointerEx(SafeFileHandle h, long dist, out long novo, uint metodo);
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr VirtualAlloc(IntPtr addr, UIntPtr size, uint type, uint protect);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool VirtualFree(IntPtr addr, UIntPtr size, uint type);
@@ -322,9 +325,13 @@ public static class DiagDisk {
     public static double WriteMBps, ReadMBps;
     public static long Mismatches, IoErrors, DoneMB, TotalMB, WrittenMB;
     public static string Error = "";
+    public static bool Do4k;
+    public static double R4kMBps, W4kMBps, R4kIops, W4kIops, R4kP99, W4kP99, W4kMax;
     private static Thread _t;
 
-    public static void Start(string path, long totalMB) {
+    public static void Start(string path, long totalMB) { Start(path, totalMB, false); }
+    public static void Start(string path, long totalMB, bool do4k) {
+        Do4k = do4k; R4kMBps = 0; W4kMBps = 0; R4kIops = 0; W4kIops = 0; R4kP99 = 0; W4kP99 = 0; W4kMax = 0;
         Cancel = false; Done = false; SetupFailed = false; Etapa = "Preparando";
         WriteMBps = 0; ReadMBps = 0; Mismatches = 0; IoErrors = 0; DoneMB = 0; WrittenMB = 0;
         TotalMB = (totalMB / 4) * 4; Error = "";
@@ -333,6 +340,34 @@ public static class DiagDisk {
         _t.Start();
     }
     public static void Stop() { Cancel = true; if (_t != null) _t.Join(60000); }
+
+    private static void Teste4k(string path, IntPtr buf, int segundos, bool escrita, out double mbps, out double iops, out double p99, out double max) {
+        mbps = 0; iops = 0; p99 = 0; max = 0;
+        uint flags = NO_BUFFERING | (escrita ? WRITE_THROUGH : 0u);
+        using (SafeFileHandle h = CreateFile(path, escrita ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ, 1, IntPtr.Zero, OPEN_EXISTING, flags, IntPtr.Zero)) {
+            if (h.IsInvalid) return;
+            long blocos = WrittenMB * 256;
+            ulong rng = 88172645463325252UL;
+            List<double> lat = new List<double>();
+            Stopwatch total = Stopwatch.StartNew(), sw = new Stopwatch();
+            while (total.Elapsed.TotalSeconds < segundos && !Cancel) {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                long bl = (long)(rng % (ulong)blocos), np;
+                SetFilePointerEx(h, bl * 4096, out np, 0);
+                uint n; sw.Restart();
+                bool ok = escrita ? WriteFile(h, buf, 4096, out n, IntPtr.Zero) : ReadFile(h, buf, 4096, out n, IntPtr.Zero);
+                sw.Stop();
+                if (!ok) { IoErrors++; Error = "Erro de E/S no teste 4K (Win32 " + Marshal.GetLastWin32Error() + ")"; break; }
+                lat.Add(sw.Elapsed.TotalMilliseconds);
+            }
+            double seg = total.Elapsed.TotalSeconds;
+            if (lat.Count == 0 || seg <= 0) return;
+            iops = lat.Count / seg; mbps = iops * 4096 / 1048576.0;
+            lat.Sort();
+            p99 = lat[(int)Math.Min(lat.Count - 1, Math.Floor(lat.Count * 0.99))];
+            max = lat[lat.Count - 1];
+        }
+    }
 
     private static void MakeChunk(long[] baseData, long[] dst, long chunk) {
         Array.Copy(baseData, dst, baseData.Length);
@@ -393,6 +428,13 @@ public static class DiagDisk {
                 }
             }
             if (sw.Elapsed.TotalSeconds > 0) ReadMBps = DoneMB / sw.Elapsed.TotalSeconds;
+            if (Do4k && !Cancel && WrittenMB >= 64 && IoErrors == 0) {
+                double m, io, p99, mx;
+                Etapa = "4K leitura";
+                Teste4k(path, buf, 10, false, out m, out io, out p99, out mx); R4kMBps = m; R4kIops = io; R4kP99 = p99;
+                Etapa = "4K escrita";
+                Teste4k(path, buf, 10, true, out m, out io, out p99, out mx); W4kMBps = m; W4kIops = io; W4kP99 = p99; W4kMax = mx;
+            }
         } catch (Exception ex) {
             SetupFailed = true; Error = ex.Message;
         } finally {
@@ -403,13 +445,45 @@ public static class DiagDisk {
         }
     }
 }
+public static class DiagLat {
+    [DllImport("winmm.dll")] private static extern uint timeBeginPeriod(uint p);
+    [DllImport("winmm.dll")] private static extern uint timeEndPeriod(uint p);
+    private static volatile bool _run;
+    private static Thread _t;
+    public static double MaxMs, AvgMs;
+    public static long Amostras, Acima2, Acima4, Acima10;
+    public static void Start() {
+        Stop();
+        MaxMs = 0; AvgMs = 0; Amostras = 0; Acima2 = 0; Acima4 = 0; Acima10 = 0;
+        _run = true;
+        _t = new Thread(Loop); _t.IsBackground = true; _t.Priority = ThreadPriority.Highest; _t.Start();
+    }
+    public static void Stop() { _run = false; if (_t != null) { _t.Join(3000); _t = null; } }
+    private static void Loop() {
+        timeBeginPeriod(1);
+        try {
+            Stopwatch sw = new Stopwatch(); double soma = 0;
+            Thread.Sleep(300);
+            while (_run) {
+                sw.Restart(); Thread.Sleep(1); sw.Stop();
+                double o = sw.Elapsed.TotalMilliseconds - 1.0; if (o < 0) o = 0;
+                soma += o; Amostras++;
+                if (o > MaxMs) MaxMs = o;
+                if (o > 2) Acima2++; if (o > 4) Acima4++; if (o > 10) Acima10++;
+                AvgMs = soma / Amostras;
+            }
+        } finally { timeEndPeriod(1); }
+    }
+}
+
 public static class DiagProc {
     private static Process _p;
     private static List<string> _l = new List<string>();
     private static object _k = new object();
-    public static void Start(string exe, string dir) {
+    public static void Start(string exe, string dir) { Start(exe, dir, ""); }
+    public static void Start(string exe, string dir, string args) {
         lock (_k) { _l = new List<string>(); }
-        ProcessStartInfo psi = new ProcessStartInfo(exe);
+        ProcessStartInfo psi = new ProcessStartInfo(exe, args);
         psi.UseShellExecute = false; psi.CreateNoWindow = true; psi.WorkingDirectory = dir;
         psi.RedirectStandardOutput = true; psi.RedirectStandardError = true; psi.RedirectStandardInput = true;
         _p = new Process(); _p.StartInfo = psi;
@@ -488,7 +562,7 @@ $VramHtml = @'
 #bar{height:10px;background:#22262d;border-radius:5px;margin-top:22px;overflow:hidden}#bar div{height:100%;width:0;background:#2f6fdb}</style></head>
 <body><canvas id="c"></canvas><div id="box"><div id="t">DiagPC - teste da memória de vídeo (VRAM)</div><div id="o">Iniciando...</div><div id="bar"><div id="b"></div></div></div>
 <script>
-var q=new URLSearchParams(location.search),dur=+(q.get('s')||300),alvoMB=+(q.get('mb')||1024),t0=performance.now();
+var q=new URLSearchParams(location.search),dur=+(q.get('s')||300),alvoMB=+(q.get('mb')||1024),t0=performance.now(),gradual=q.get('gradual')==='1';
 var c=document.getElementById('c'),o=document.getElementById('o'),bar=document.getElementById('b'),T=document.getElementById('t');
 var gl=null,pr=null,uT,uS,uP,uW,W=4096,texs=[],fbs=[],buf=null,u32=null,maxTex=0,limite=null;
 var estado='iniciando',passada=0,erros=0,primeiro='',verifMB=0,idx=0,fase='escrita';
@@ -535,15 +609,16 @@ function alocar(){
   if(gl.getError()!==gl.NO_ERROR){gl.deleteTexture(t);maxTex=texs.length;break;}
   var f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);
   if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE){gl.deleteFramebuffer(f);gl.deleteTexture(t);maxTex=texs.length;break;}
-  escrever(texs.length,f,0,12345);gl.finish();
+  escrever(texs.length,f,0,gradual?seedDe(0):12345);gl.finish();
   if(gl.getError()===gl.OUT_OF_MEMORY){gl.deleteFramebuffer(f);gl.deleteTexture(t);maxTex=texs.length;break;}
   texs.push(t);fbs.push(f);
+  if(gradual){verificar(texs.length-1);break;}
  }
- titulo('alocando');o.textContent='Reservando memória de vídeo: '+mbAloc()+' de '+alvoMB+' MB';bar.style.width=Math.min(100,texs.length/Math.max(1,maxTex)*100)+'%';
+ titulo(gradual?'gradual':'alocando');o.textContent=(gradual?'VRAM gradual: ':'Reservando memória de vídeo: ')+mbAloc()+' de '+alvoMB+' MB'+(gradual?(erros?'  |  ERROS: '+erros:'  |  sem erros até aqui'):'');bar.style.width=Math.min(100,texs.length/Math.max(1,maxTex)*100)+'%';
  if(estado!=='alocando')return;
- if(texs.length<maxTex){setTimeout(alocar,0);return;}
+ if(texs.length<maxTex){setTimeout(alocar,gradual?700:0);return;}
  if(!texs.length){fail('não foi possível reservar memória de vídeo');return;}
- estado='testando';fase='escrita';idx=0;setTimeout(ciclo,0);
+ estado='testando';fase=gradual?'verificacao':'escrita';idx=0;setTimeout(ciclo,0);
 }
 function verificar(ti){
  gl.bindFramebuffer(gl.FRAMEBUFFER,fbs[ti]);gl.readPixels(0,0,W,W,gl.RGBA,gl.UNSIGNED_BYTE,buf);
@@ -618,6 +693,7 @@ function Add-Achado {
         [string]$Categoria, [string]$Titulo, [string]$Detalhe = ''
     )
     $script:Achados.Add([pscustomobject]@{ Nivel = $Nivel; Categoria = $Categoria; Titulo = $Titulo; Detalhe = $Detalhe })
+    if ($script:Gui) { Add-GuiAchado $Nivel $Titulo }
     $cor = @{ CRITICO = 'Red'; ATENCAO = 'Yellow'; INFO = 'DarkCyan'; OK = 'Green' }[$Nivel]
     $rot = @{ CRITICO = '[CRÍTICO]'; ATENCAO = '[ATENÇÃO]'; INFO = '[INFO]   '; OK = '[OK]     ' }[$Nivel]
     Write-Host ("   {0} {1}" -f $rot, $Titulo) -ForegroundColor $cor
@@ -659,6 +735,11 @@ function Invoke-Seguro([string]$nome, [scriptblock]$bloco) {
     }
 }
 
+function ConvertTo-Data($v) {
+    if ($v -is [datetime]) { return $v }
+    return [datetime]::ParseExact("$v", 'yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+}
+
 function Get-Num($v) {
     if ($null -eq $v) { return $null }
     $d = 0.0
@@ -688,7 +769,8 @@ function Write-Etapa([string]$titulo, [string]$sub = '') {
         Add-GuiLog ''
         Add-GuiLog ("> " + $titulo) 'Cyan' -Negrito
         if ($sub) { Add-GuiLog "   $sub" 'DarkGray' }
-        $script:G.etapa.Text = $titulo; $script:G.etapa.ForeColor = [Drawing.Color]::White; $script:G.resta.Text = ''
+        $script:G.titulo.Text = $titulo; $script:G.sub.Text = ''
+        if ($script:Rodando -and $null -ne $script:EtapaIdx -and $script:EtapaIdx -ge 0) { $script:G.topo.Text = ('{0} · ETAPA {1} DE {2}' -f $script:G.topo.Text.Split('·')[0].Trim(), ($script:EtapaIdx + 1), @($script:PlanoEtapas).Count) }
         [System.Windows.Forms.Application]::DoEvents()
         return
     }
@@ -757,7 +839,7 @@ function Test-ExecucaoAnterior {
     }
 
     Write-Etapa 'Execução anterior não terminou'
-    $ultima = [datetime]::ParseExact($e.UltimaAtualizacao, 'yyyy-MM-ddTHH:mm:ss', $Cult)
+    $ultima = ConvertTo-Data $e.UltimaAtualizacao
     $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
     $leit = 'Últimas leituras antes de parar: CPU {0} ({1}), GPU {2} ({3}). Máximas da sessão: CPU {4}, GPU {5}.{7} Dados da sessão: {6}' -f `
         (Fmt $e.CpuTemp '°C'), (Fmt $e.CpuLoad '% carga'), (Fmt $e.GpuTemp '°C'), (Fmt $e.GpuLoad '% carga'),
@@ -781,6 +863,8 @@ function Test-ExecucaoAnterior {
                     Testado = '' })
         } elseif ("$($e.Fase)" -match 'placa de vídeo|combinado') {
             $script:Flags.GpuFalhou = $true
+        } elseif ("$($e.Fase)" -match 'bateria') {
+            Add-Achado CRITICO 'Bateria' 'O notebook desligou NA BATERIA durante o teste de bateria' "Último status: $($e.Detalhe). Bateria com célula fraca ou descalibrada: desliga antes de chegar a 0%."
         }
     } else {
         Add-Achado INFO 'Execução anterior' ("O teste anterior foi interrompido (janela fechada) na etapa: {0}" -f $e.Fase) $leit
@@ -915,6 +999,7 @@ function Read-Sensores {
         CpuTemp = $null; CpuLoad = $null; CpuClock = $null; CpuPerf = $null; CpuPower = $null
         GpuTemp = $null; GpuHotspot = $null; GpuLoad = $null; GpuClock = $null; GpuPower = $null
         DiscoTemp = $null; RamUso = $null; GpuFps = $null
+        V12 = $null; V5 = $null; V33 = $null; Vcore = $null; FanCpu = $null; Fans = $null; GpuFan = $null; VramUsada = $null; BusClock = $null; Bateria = $null
     }
     if ($script:LHM) {
         try {
@@ -934,7 +1019,30 @@ function Read-Sensores {
                     if ($ck.Count) { $s.CpuClock = ($ck | Measure-Object Value -Average).Average }
                     $pw = $sens | Where-Object { $_.SensorType.ToString() -eq 'Power' -and $_.Name -match 'Package' -and $null -ne $_.Value } | Select-Object -First 1
                     if ($pw) { $s.CpuPower = [double]$pw.Value }
+                    $vc = $sens | Where-Object { $_.SensorType.ToString() -eq 'Voltage' -and $_.Name -match 'Core|VID' -and $_.Value -gt 0.3 } | Select-Object -First 1
+                    if ($vc -and $null -eq $s.Vcore) { $s.Vcore = [double]$vc.Value }
+                    $bc = $sens | Where-Object { $_.SensorType.ToString() -eq 'Clock' -and $_.Name -eq 'Bus Speed' -and $_.Value -gt 0 } | Select-Object -First 1
+                    if ($bc) { $s.BusClock = [double]$bc.Value }
+                } elseif ($tipo -eq 'Motherboard') {
+                    foreach ($x in $sens) {
+                        if ($null -eq $x.Value) { continue }
+                        $st = $x.SensorType.ToString(); $nm = "$($x.Name)"
+                        if ($st -eq 'Voltage') {
+                            if ($nm -match '^\+?12 ?V' -and $x.Value -gt 6) { $s.V12 = [double]$x.Value }
+                            elseif ($nm -match '^\+?5 ?V' -and $nm -notmatch 'SB|Standby|Dual' -and $x.Value -gt 2.5) { $s.V5 = [double]$x.Value }
+                            elseif ($nm -match '^\+?3\.3 ?V|^3VCC' -and $x.Value -gt 1.5) { $s.V33 = [double]$x.Value }
+                            elseif ($nm -match 'Vcore|CPU Core' -and $x.Value -gt 0.3) { $s.Vcore = [double]$x.Value }
+                        } elseif ($st -eq 'Fan') {
+                            if (-not $s.Fans) { $s.Fans = @{} }
+                            $s.Fans[$nm] = [double]$x.Value
+                            if ($null -eq $s.FanCpu -or $nm -match 'CPU') { if ($nm -match 'CPU' -or $null -eq $s.FanCpu) { $s.FanCpu = [double]$x.Value } }
+                        }
+                    }
                 } elseif ($tipo -like 'Gpu*') {
+                    $gfan = $sens | Where-Object { $_.SensorType.ToString() -eq 'Fan' -and $null -ne $_.Value } | Select-Object -First 1
+                    if ($gfan) { $s.GpuFan = Get-Max $s.GpuFan $gfan.Value }
+                    $vu = $sens | Where-Object { $_.Name -eq 'GPU Memory Used' -and $null -ne $_.Value } | Select-Object -First 1
+                    if ($vu) { $s.VramUsada = Get-Max $s.VramUsada $vu.Value }
                     $core = $temps | Where-Object { $_.Name -eq 'GPU Core' } | Select-Object -First 1
                     if (-not $core) { $core = $temps | Where-Object { $_.Name -notmatch 'Hot ?Spot|Memory|Junction' } | Select-Object -First 1 }
                     $hot = $temps | Where-Object { $_.Name -match 'Hot ?Spot|Junction' } | Select-Object -First 1
@@ -968,6 +1076,9 @@ function Read-Sensores {
         $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
         $s.RamUso = 100 - ($os.FreePhysicalMemory / $os.TotalVisibleMemorySize * 100)
     } catch {}
+    if ($script:TemBateria) {
+        try { $bt = Get-CimInstance Win32_Battery -ErrorAction Stop | Select-Object -First 1; if ($bt) { $s.Bateria = [double]$bt.EstimatedChargeRemaining } } catch {}
+    }
     # Fallback NVIDIA
     if ($null -eq $s.GpuTemp -and $script:NvSmi) {
         try {
@@ -1006,9 +1117,12 @@ function Read-Sensores {
 
 function Add-Amostra($s) {
     $script:Amostras.Add($s)
+    foreach ($p in 'CpuTemp', 'CpuClock', 'CpuPower', 'Vcore', 'V12', 'V5', 'V33', 'FanCpu', 'GpuTemp', 'GpuHotspot', 'GpuFan', 'VramUsada', 'DiscoTemp', 'RamUso') {
+        if ($null -ne $s.$p) { $script:MaxSens[$p] = Get-Max $script:MaxSens[$p] $s.$p }
+    }
     $script:MaxCpu = Get-Max $script:MaxCpu $s.CpuTemp
     $script:MaxGpu = Get-Max $script:MaxGpu $s.GpuTemp
-    $props = 'CpuTemp', 'CpuLoad', 'CpuClock', 'CpuPerf', 'CpuPower', 'GpuTemp', 'GpuHotspot', 'GpuLoad', 'GpuClock', 'GpuPower', 'GpuFps', 'DiscoTemp', 'RamUso'
+    $props = 'CpuTemp', 'CpuLoad', 'CpuClock', 'CpuPerf', 'CpuPower', 'GpuTemp', 'GpuHotspot', 'GpuLoad', 'GpuClock', 'GpuPower', 'GpuFps', 'DiscoTemp', 'RamUso', 'V12', 'V5', 'V33', 'Vcore', 'FanCpu', 'GpuFan', 'VramUsada', 'Bateria'
     try {
         if (-not $script:CsvIniciado) {
             Set-Content -Path $ArqCsv -Value ('Hora;Etapa;' + ($props -join ';')) -Encoding UTF8
@@ -1035,7 +1149,8 @@ function Invoke-Fase {
     param(
         [string]$Nome, [int]$Segundos,
         [scriptblock]$Iniciar = {}, [scriptblock]$Parar = {},
-        [scriptblock]$Status = { '' }, [scriptblock]$Terminou = { $false }
+        [scriptblock]$Status = { '' }, [scriptblock]$Terminou = { $false },
+        [int]$Intervalo = 2
     )
     $script:FaseAtual = $Nome
     $script:UltimoStatus = ''
@@ -1065,7 +1180,7 @@ function Invoke-Fase {
                 break
             }
             if (Test-TeclaPular) { $reg.Situacao = 'Pulada pelo usuário'; break }
-            $espera = [int](2000 - ((Get-Date) - $s.Hora).TotalMilliseconds)
+            $espera = [int]($Intervalo * 1000 - ((Get-Date) - $s.Hora).TotalMilliseconds)
             if ($espera -gt 50) { Wait-Ms $espera }
         }
     } finally {
@@ -1226,6 +1341,7 @@ function Get-ResultadoVulkan($vi, [string]$situacao) {
 
 function Set-ResultadoVram($r) {
     $script:VramResultado = $r
+    Set-PassFail 'Memória de vídeo (VRAM)' $r
     switch ($r.Resultado) {
         'PASS' { Add-Achado OK 'Memória de vídeo' "VRAM: PASS ($($r.Metodo))" $r.Detalhe }
         'FAIL' { $script:Flags.VramErros = $true; Add-Achado CRITICO 'Memória de vídeo' "VRAM: FAIL - memória de vídeo com defeito ($($r.Metodo))" $r.Detalhe }
@@ -1236,15 +1352,15 @@ function Set-ResultadoVram($r) {
     Write-Host ("   ============  MEMÓRIA DE VÍDEO: {0}  ============" -f $r.Resultado) -ForegroundColor $cor
 }
 
-function Invoke-TesteVram([int]$seg) {
-    $nome = 'Teste de memória de vídeo (VRAM)'
+function Invoke-TesteVram([int]$seg, [switch]$Gradual) {
+    $nome = $(if ($Gradual) { 'Teste de memória de vídeo (VRAM gradual)' } else { 'Teste de memória de vídeo (VRAM)' })
     $vi = Get-VramInfo
     if (-not $vi -or -not $vi.Dedicada) {
         Add-Achado INFO 'Memória de vídeo' 'Teste de VRAM não aplicável: sem placa de vídeo dedicada' 'Vídeo integrado usa a memória RAM do sistema, que já é coberta pelo teste de RAM.'
         return
     }
     $script:Inv['Memória de vídeo'] = '{0:N1} GB ({1})' -f ($vi.MB / 1024), $vi.Nome
-    $vk = Get-MemtestVulkan
+    $vk = $(if ($Gradual) { $null } else { Get-MemtestVulkan })
     if ($vk) {
         $segVk = [Math]::Max(330, $seg)
         $script:VkFim = $false; $script:VkEscolhido = $false; $script:VkInicio = Get-Date
@@ -1260,30 +1376,33 @@ function Invoke-TesteVram([int]$seg) {
         Write-Host "   memtest_vulkan não funcionou neste PC ($($r.Detalhe)). Usando o teste pelo navegador." -ForegroundColor Yellow
         $seg = [Math]::Min([Math]::Max(180, $seg), 300)
     }
-    # Reserva: WebGL2 no navegador
-    $alvo = Get-AlvoVramMB $vi
+    # Reserva (ou modo gradual): WebGL2 no navegador
+    $alvo = $(if ($Gradual) { [int]($vi.MB * 0.95) } else { Get-AlvoVramMB $vi })
+    $q = $(if ($Gradual) { "&mb=$alvo&gradual=1" } else { "&mb=$alvo" })
     $script:okVramNav = $false
-    Invoke-Fase -Nome "$nome - navegador" -Segundos $seg `
-        -Iniciar { $script:okVramNav = Start-GpuStress $seg 'vram' "&mb=$alvo"; if ($script:okVramNav) { Wait-Ms 3000 } } `
+    Invoke-Fase -Nome $(if ($Gradual) { $nome } else { "$nome - navegador" }) -Segundos $seg `
+        -Iniciar { $script:okVramNav = Start-GpuStress $seg 'vram' $q; if ($script:okVramNav) { Wait-Ms 3000 } } `
         -Parar { Stop-GpuStress } `
         -Terminou { (-not $script:okVramNav) -or ("$($script:GpuTitulo)" -match 'FALHA|SEMWEBGL2') } `
-        -Status { $t = "$($script:GpuTitulo)"; if ($t -match 'mb=(\d+).*passada=(\d+).*erros=(\d+)') { 'VRAM {0} MB passada {1} erros {2}' -f $Matches[1], $Matches[2], $Matches[3] } else { 'iniciando...' } }
+        -Status { $t = "$($script:GpuTitulo)"; if ($t -match 'mb=(\d+).*passada=(\d+).*erros=(\d+)') { '{3}VRAM {0} MB passada {1} erros {2}' -f $Matches[1], $Matches[2], $Matches[3], $(if ($t -match 'gradual') { 'gradual · ' } else { '' }) } else { 'iniciando...' } }
     $t = "$($script:GpuTitulo)"
     $mb = 0; $pas = 0; $er = 0
     if ($t -match 'mb=(\d+)') { $mb = [int]$Matches[1] }
     if ($t -match 'passada=(\d+)') { $pas = [int]$Matches[1] }
     if ($t -match 'erros=(\d+)') { $er = [int]$Matches[1] }
     $tam = '{0:N1} GB (~{1:N0}% de {2:N1} GB)' -f ($mb / 1024), ($mb / [Math]::Max(1, $vi.MB) * 100), ($vi.MB / 1024)
-    $mk = { param($r, $d) [pscustomobject]@{ Resultado = $r; Metodo = 'navegador WebGL2'; Detalhe = $d; Testado = $tam } }
+    $mk = { param($r, $d) [pscustomobject]@{ Resultado = $r; Metodo = $(if ($Gradual) { 'VRAM gradual (WebGL2)' } else { 'navegador WebGL2' }); Detalhe = $d; Testado = $tam } }
     if (-not $script:okVramNav) { Add-Achado INFO 'Memória de vídeo' 'Teste de VRAM não executado: Edge/Chrome não encontrado' ''; return }
     if ($t -match 'SEMWEBGL2') { Set-ResultadoVram (& $mk 'INCONCLUSIVO' 'WebGL2 indisponível neste driver.'); return }
     if ($er -gt 0) { Set-ResultadoVram (& $mk 'FAIL' ("{0} erro(s) na memória de vídeo. Testado: {1}." -f $er, $tam)); return }
     if ($t -match 'FALHA') { $script:Flags.GpuFalhou = $true; Set-ResultadoVram (& $mk 'FAIL' ("A placa de vídeo travou durante o teste de memória. {0}" -f ($t -replace '^DiagPC VRAM ', ''))); return }
+    if ($Gradual -and $t -match 'FALHA') { Set-ResultadoVram (& $mk 'FAIL' ("A placa travou ao chegar em ~{0} MB de VRAM em uso." -f $mb)); return }
+    if ($Gradual -and $mb -gt 0) { Set-ResultadoVram (& $mk $(if ($pas -ge 1) { 'PASS' } else { 'INCONCLUSIVO' }) ("Chegou a {0} sem travar nem errar ({1} passada(s) completas depois de ocupar)." -f $tam, $pas)); return }
     if ($pas -ge 1) { Set-ResultadoVram (& $mk 'PASS' ("Nenhum erro em {0} passada(s). Testado: {1}. Cobertura menor que a do memtest_vulkan." -f $pas, $tam)); return }
     Set-ResultadoVram (& $mk 'INCONCLUSIVO' "O teste não completou nenhuma passada. Testado: $tam.")
 }
 
-function Get-HtmlVram {
+function Get-HtmlVramAntigo {
     $r = $script:VramResultado
     if (-not $r) { return '' }
     $cls = @{ PASS = 'ok'; FAIL = 'crit' }[$r.Resultado]; if (-not $cls) { $cls = 'aten' }
@@ -1961,6 +2080,8 @@ function Get-Conclusoes {
     if ($F.RamErros -or $F.BsodRam) { $C.Add('MEMÓRIA RAM suspeita: teste um pente por vez, limpe os contatos (borracha), desative XMP/DOCP na BIOS. Para confirmar, use MemTest86 em pendrive.') }
     if ($F.DiscoErros -or $F.SmartRuim -or $F.BsodDisco) { $C.Add('SSD/HD com problema: faça BACKUP imediatamente e substitua. Em SATA, troque o cabo antes de condenar o disco.') }
     elseif ($F.DiscoAvisos) { $C.Add('Avisos de disco nos logs (resets/retentativas) explicam travamentos de alguns segundos: cabo SATA, firmware do SSD, modo AHCI e saúde do disco.') }
+    if ($F.FonteRuim) { $C.Add('FONTE com tensão fora do padrão ATX: troque a fonte (ou teste com outra) antes de qualquer outro reparo. Tensão errada causa desligamentos, travamentos e pode danificar componentes.') }
+    if ($F.Latencia) { $C.Add('Latência alta do sistema (travadinhas, áudio estalando): atualize/reinstale drivers de Wi-Fi, som e chipset; use o LatencyMon para achar o culpado.') }
     if ($F.VramErros) { $C.Add('MEMÓRIA DE VÍDEO (VRAM) com defeito - FAIL: chip de memória, solda (reballing/troca de chip), superaquecimento das memórias ou overclock de memória. Sintomas típicos: artefatos, tela preta, travamento em jogos, erro 43.') }
     if ($F.Tdr -or $F.BsodGpu -or $F.GpuFalhou) { $C.Add('PLACA DE VÍDEO/driver: reinstale o driver limpo (DDU + driver novo do site). Se continuar com temperatura normal, suspeite da GPU ou da fonte.') }
     if ($F.CpuErros -or $F.WheaFatal -or $F.BsodHw) { $C.Add('INSTABILIDADE de hardware: remova overclock/undervolt, restaure padrões da BIOS (e atualize a BIOS). Persistindo: CPU, placa-mãe ou fonte.') }
@@ -2055,7 +2176,7 @@ ul.conc{padding:0}
 <h1>Relatório DiagPC</h1>
 <div class="sub">$(HtmlEnc $script:Inv['Computador']) &middot; $(Get-Date -Format 'dd/MM/yyyy HH:mm') &middot; duração $dur &middot; modo $(HtmlEnc $Modo)</div>
 <div class="ver $vcls">$(HtmlEnc $veredito)</div>
-$(Get-HtmlVram)
+$(Get-HtmlPassFail)
 <h2>Conclusão / prováveis causas</h2><ul class="conc">
 "@)
     foreach ($c in $script:Conclusoes) { [void]$sb.Append("<li>$(HtmlEnc $c)</li>") }
@@ -2082,6 +2203,8 @@ $(Get-HtmlVram)
     if ($svg) {
         [void]$sb.Append("<h2>Temperaturas ao longo do teste</h2><div class='leg'><span><i style='background:#d9363e'></i>CPU °C</span><span><i style='background:#2f6fdb'></i>GPU °C</span><span><i style='background:#c9ced6'></i>Carga da CPU (%)</span></div>$svg")
     }
+
+    [void]$sb.Append((Get-HtmlAntesDepois))
 
     # Hardware
     [void]$sb.Append('<h2>Hardware</h2><table>')
@@ -2179,7 +2302,8 @@ function Read-MenuConsole {
         Write-Host '   [2] Completo     ~35 min  (recomendado para "desliga sozinho" / "trava")'
         Write-Host '   [3] Personalizado         (você escolhe tempo e testes)'
         Write-Host '   [4] Só diagnóstico ~2 min (logs, SMART, inventário - sem estresse)'
-        Write-Host '   [5] Só placa de vídeo     (VRAM ou estresse completo da GPU)'
+        Write-Host '   [5] Só placa de vídeo     (VRAM, VRAM gradual ou estresse completo)'
+        Write-Host '   [6] Modo vigia            (monitora por horas, pega travamento intermitente)'
         Write-Host ''
         $op = Read-Host '   Opção [2]'
         switch ($op) {
@@ -2187,14 +2311,20 @@ function Read-MenuConsole {
             '3' { $script:Modo = 'Personalizado' }
             '4' { $script:Modo = 'Diagnostico' }
             '5' { $script:Modo = 'PlacaVideo' }
+            '6' { $script:Modo = 'Vigia' }
             default { $script:Modo = 'Completo' }
         }
     }
     if ($script:Modo -eq 'PlacaVideo' -and -not $script:ParamsOriginais.ContainsKey('TesteGPU')) {
         Write-Host '   [1] Só memória de vídeo (VRAM)      ~10 min  (PASS/FAIL)'
-        Write-Host '   [2] Completo: estresse + VRAM       ~20 min'
-        $o = Read-Host '   Opção [2]'
-        $script:TesteGPU = $(if ($o -eq '1') { 'Vram' } else { 'Completo' })
+        Write-Host '   [2] VRAM gradual                    ~8 min   (acha o ponto onde trava)'
+        Write-Host '   [3] Completo: estresse + VRAM       ~20 min'
+        $o = Read-Host '   Opção [3]'
+        $script:TesteGPU = $(switch ($o) { '1' { 'Vram' } '2' { 'Gradual' } default { 'Completo' } })
+    }
+    if ($script:Modo -eq 'Vigia' -and -not $script:Minutos) {
+        $h = Read-Host '   Quantas horas de monitoramento? [2]'
+        $script:MinutosEscolhido = 120; if ($h -match '^\d+([\.,]\d+)?$') { $script:MinutosEscolhido = [int]([double]($h -replace ',', '.') * 60) }
     }
     if ($script:Modo -eq 'Personalizado') {
         if (-not $script:Minutos) {
@@ -2207,6 +2337,26 @@ function Read-MenuConsole {
         if (-not $script:ParamsOriginais.ContainsKey('SemGPU')) { $script:SemGPU = [switch](-not (Read-SimNao 'Estresse da placa de vídeo?')) }
         if (-not $script:ParamsOriginais.ContainsKey('SemDisco')) { $script:SemDisco = [switch](-not (Read-SimNao 'Teste de gravação/leitura do SSD/HD?')) }
     }
+    if (-not $script:ParamsOriginais.ContainsKey('Extras')) {
+        Write-Host ''
+        Write-Host '   Extras: [1] Padrão (só antes e depois)  [2] Tudo  [3] Escolher um por um' -ForegroundColor White
+        $o = Read-Host '   Opção [1]'
+        switch ($o) {
+            '2' { Set-ExtrasTudo }
+            '3' { foreach ($k in $ExtrasInfo.Keys) { $script:Extras[$k] = Read-SimNao ("{0} ({1})?" -f $ExtrasInfo[$k].Nome, $ExtrasInfo[$k].Desc) $script:Extras[$k] } }
+            default { Set-ExtrasPadrao }
+        }
+    }
+}
+
+function Set-ExtrasDeParametro {
+    if (-not $script:ParamsOriginais.ContainsKey('Extras')) { return }
+    Set-ExtrasPadrao
+    foreach ($x in $script:ParamsOriginais['Extras']) {
+        if ($x -match '^(Tudo|Todos|All)$') { Set-ExtrasTudo }
+        elseif ($x -match '^(Padrao|Padrão|Nenhum)$') { Set-ExtrasPadrao }
+        else { foreach ($k in $ExtrasInfo.Keys) { if ($k -like $x) { $script:Extras[$k] = $true } } }
+    }
 }
 
 function Initialize-Plano {
@@ -2217,15 +2367,20 @@ function Initialize-Plano {
         'Rapido' { if (-not $min) { $min = 10 }; $script:tamDiscoMB = 1024; $script:SemVRAM = $true }
         'Completo' { if (-not $min) { $min = 35 }; $script:tamDiscoMB = 4096 }
         'Diagnostico' { $min = 2; $script:SemCPU = $true; $script:SemRAM = $true; $script:SemDisco = $true; $script:SemGPU = $true; $script:SemVRAM = $true }
+        'Vigia' { if (-not $min) { $min = 120 }; $script:SemCPU = $true; $script:SemRAM = $true; $script:SemDisco = $true; $script:SemGPU = $true; $script:SemVRAM = $true }
         'PlacaVideo' {
-            if (-not $min) { $min = $(if ($script:TesteGPU -eq 'Vram') { 10 } else { 20 }) }
+            if (-not $min) { $min = $(switch ($script:TesteGPU) { 'Vram' { 10 } 'Gradual' { 8 } default { 20 } }) }
             $script:SemCPU = $true; $script:SemRAM = $true; $script:SemDisco = $true; $script:SemVRAM = $false
-            $script:SemGPU = ($script:TesteGPU -eq 'Vram')
+            $script:SemGPU = ($script:TesteGPU -ne 'Completo')
         }
         'Personalizado' { if (-not $min) { $min = 45 }; $script:tamDiscoMB = [Math]::Min(8192, [Math]::Max(1024, $min * 100)) }
     }
+    if ((Test-Extra 'SSD4K') -and $script:SemDisco -and $script:Modo -in 'Personalizado', 'Completo', 'Rapido') { $script:SemDisco = $false; $script:tamDiscoMB = [Math]::Max(1024, $script:tamDiscoMB) }
     $script:MinutosPlano = $min
-    $tempoFixo = 30 + $(if ($script:Modo -eq 'PlacaVideo') { 60 } else { 90 }) + $(if ($script:SemDisco) { 0 } else { [int]($script:tamDiscoMB / 30) })
+    $tLat = $(if (Test-Extra 'Latencia') { 40 } else { 0 })
+    $tBat = $(if ((Test-Extra 'Bateria') -and $script:TemBateria) { 600 } else { 0 })
+    $tDisco = $(if ($script:SemDisco) { 0 } else { [int]($script:tamDiscoMB / 30) + $(if (Test-Extra 'SSD4K') { 20 } else { 0 }) })
+    $tempoFixo = 30 + $(if ($script:Modo -eq 'PlacaVideo') { 60 } else { 90 }) + $tDisco + $tLat
     $orcamento = [Math]::Max(240, $min * 60 - $tempoFixo)
     $script:pesos = [ordered]@{}
     if (-not $script:SemRAM) { $script:pesos.RAM = 0.25 }
@@ -2233,16 +2388,21 @@ function Initialize-Plano {
     if (-not $script:SemVRAM) { $script:pesos.VRAM = 0.22 }
     if (-not $script:SemGPU) { $script:pesos.GPU = 0.18 }
     if (-not $script:SemCPU -and -not $script:SemGPU) { $script:pesos.Combo = 0.15 }
-    $somaPesos = ($script:pesos.Values | Measure-Object -Sum).Sum
     $script:tempos = @{}
+    $somaPesos = ($script:pesos.Values | Measure-Object -Sum).Sum
     foreach ($k in $script:pesos.Keys) { $script:tempos[$k] = [int]($orcamento * $script:pesos[$k] / $somaPesos) }
-    if ($script:tempos.ContainsKey('VRAM') -and $script:tempos.VRAM -lt 330) { $script:tempos.VRAM = 330 }
+    if ($script:tempos.ContainsKey('VRAM') -and $script:tempos.VRAM -lt 330 -and $script:TesteGPU -ne 'Gradual') { $script:tempos.VRAM = 330 }
+    if ($script:Modo -eq 'Vigia') { $script:tempos.Vigia = [Math]::Max(300, $min * 60 - $tempoFixo) }
+    $script:PlanoEtapas = @(Get-ListaEtapas)
+    $script:TotalPlanejado = $tempoFixo + $tBat + (($script:tempos.Values | Measure-Object -Sum).Sum)
 
     $planos = @()
     if (-not $script:SemDisco) { $planos += "SSD/HD ($($script:tamDiscoMB) MB)" }
-    foreach ($k in $script:pesos.Keys) { $planos += '{0} {1}' -f @{ RAM = 'RAM'; CPU = 'CPU'; VRAM = 'VRAM'; GPU = 'GPU'; Combo = 'CPU+GPU' }[$k], (Format-Duracao $script:tempos[$k]) }
+    foreach ($k in $script:tempos.Keys) { $planos += '{0} {1}' -f @{ RAM = 'RAM'; CPU = 'CPU'; VRAM = 'VRAM'; GPU = 'GPU'; Combo = 'CPU+GPU'; Vigia = 'Vigia' }[$k], (Format-Duracao $script:tempos[$k]) }
+    $ex = @($ExtrasInfo.Keys | Where-Object { $script:Extras[$_] } | ForEach-Object { $ExtrasInfo[$_].Nome })
     Write-Host ''
     Write-Host "   Modo: $($script:Modo)$(if ($script:Modo -eq 'PlacaVideo') { " ($($script:TesteGPU))" })  |  Testes: $(if ($planos) { $planos -join ', ' } else { 'nenhum estresse' })" -ForegroundColor White
+    Write-Host "   Extras: $(if ($ex.Count) { $ex -join ', ' } else { 'nenhum' })" -ForegroundColor White
     Write-Host '   Feche os programas abertos. Não use o PC durante o teste. Notebook: deixe na TOMADA.' -ForegroundColor Yellow
     Write-Host '   Se o PC desligar sozinho no meio do teste, ligue e rode o DiagPC de novo: ele vai registrar isso.' -ForegroundColor Yellow
     Write-Host ''
@@ -2273,6 +2433,9 @@ function Reset-Estado {
     $script:PularSolicitado = $false; $script:CancelarSolicitado = $false
     $script:Modulos = $null; $script:Gpus = $null
     $script:VramResultado = $null; $script:VkFim = $false; $script:okVramNav = $false; $script:UltimoStatus = ''
+    $script:PassFail = [ordered]@{}; $script:EstadoEtapa = @{}; $script:MaxSens = @{}; $script:EtapaIdx = $null; $script:EtapaAtual = $null
+    $script:PcieRepouso = @(); $script:PcieCarga = @(); $script:LatenciaMax = $null; $script:Resumo4k = $null; $script:ResumoBateria = $null
+    $script:CpuModoAvx = $false; $script:PcieMedido = $false
 }
 
 function Test-Cancelado { if ($script:CancelarSolicitado) { throw 'Teste interrompido pelo usuário' } }
@@ -2295,6 +2458,9 @@ function Wait-Ms([int]$ms) {
 function Start-Diagnostico {
     Reset-Estado
     Initialize-Plano
+    if ($script:Gui) { $script:G.etapas.Definir([string[]]@($script:PlanoEtapas | ForEach-Object { $NomesEtapa[$_] })) }
+    $vg = Get-VramInfo
+    $script:GpuCurta = $(if ($vg) { ($vg.Nome -replace 'NVIDIA |GeForce |AMD |Radeon\(TM\) |\(R\)|\(TM\)|Graphics', '').Trim() } else { 'vídeo' })
     $nThreads = [Environment]::ProcessorCount
     $tamDiscoMB = $script:tamDiscoMB; $tempos = $script:tempos; $pesos = $script:pesos
     $Modo = $script:Modo; $SemCPU = $script:SemCPU; $SemRAM = $script:SemRAM; $SemGPU = $script:SemGPU; $SemDisco = $script:SemDisco; $SemVRAM = $script:SemVRAM
@@ -2304,7 +2470,9 @@ function Start-Diagnostico {
         Save-Estado 'Rodando'
         [DiagSys]::ManterAcordado($true)
         Initialize-Sensores
+        Test-RamBootResultado
 
+        Start-Etapa 'Repouso'
         Invoke-Fase -Nome 'Repouso' -Segundos $(if ($Modo -eq 'Diagnostico') { 15 } else { 30 })
         $st = Get-StatsFase 'Repouso'
         if ($null -ne $st.CpuTempMed) {
@@ -2321,15 +2489,25 @@ function Start-Diagnostico {
             Add-Achado ATENCAO 'Desempenho' ('Processador {0:N0}% ocupado em repouso' -f $st.CpuLoadMed) "Algo está consumindo CPU em segundo plano (processos com mais CPU acumulada: $top). Pode ser atualização do Windows, antivírus ou malware."
         }
 
+        Stop-Etapa
+        if (Test-Extra 'PCIe') { $script:PcieRepouso = @(Get-PcieLinks) }
+        if (Test-Extra 'Latencia') { Test-Cancelado; Start-Etapa 'Latencia'; Invoke-Seguro 'Latência' { Invoke-TesteLatencia }; Stop-Etapa }
+
         Test-Cancelado
+        Start-Etapa 'Coleta'
+        Write-Etapa 'Coletando informações, logs e SMART'
         Invoke-Seguro 'Informações do computador' { Get-Inventario }
         Invoke-Seguro 'Logs do Windows' { Get-AnaliseEventos }
         if ($Modo -ne 'PlacaVideo') { Invoke-Seguro 'Saúde dos discos' { Get-SaudeArmazenamento } }
+        Stop-Etapa
         Test-Cancelado
         $script:InicioTestes = Get-Date
 
         # --- Disco ---
         if (-not $SemDisco) {
+            Start-Etapa 'SSD'
+            $ehSsd = $false
+            try { $num0 = (Get-Partition -DriveLetter $env:SystemDrive.TrimEnd(':')).DiskNumber; $pd0 = Get-PhysicalDisk | Where-Object { "$($_.DeviceId)" -eq "$num0" }; $ehSsd = ("$($pd0.MediaType)" -eq 'SSD' -or "$($pd0.BusType)" -eq 'NVMe') } catch {}
             $vol = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$($env:SystemDrive)'"
             $livreMB = [int64]($vol.FreeSpace / 1MB)
             $tam = [int64][Math]::Min($tamDiscoMB, ($livreMB - 3072) * 0.5)
@@ -2337,7 +2515,7 @@ function Start-Diagnostico {
             if ($tam -ge 256) {
                 $arqTeste = Join-Path $env:SystemDrive 'diagpc_teste_disco.tmp'
                 Invoke-Fase -Nome 'Teste de SSD/HD' -Segundos 1800 `
-                    -Iniciar { [DiagDisk]::Start($arqTeste, $tam) } `
+                    -Iniciar { [DiagDisk]::Start($arqTeste, $tam, (Test-Extra 'SSD4K')) } `
                     -Terminou { [DiagDisk]::Done } `
                     -Parar { if (-not [DiagDisk]::Done) { [DiagDisk]::Stop() } } `
                     -Status { '{0} {1}/{2} MB' -f [DiagDisk]::Etapa, [DiagDisk]::DoneMB, [DiagDisk]::TotalMB }
@@ -2357,6 +2535,7 @@ function Start-Diagnostico {
                     elseif (-not $ehSsd -and $r -lt 50) { Add-Achado ATENCAO 'Teste de disco' "Disco muito lento: $txtV" 'HD mecânico desgastado ou com setores ruins.' }
                     else { Add-Achado OK 'Teste de disco' $txtV }
                 }
+                if (Test-Extra 'SSD4K') { Test-Ssd4k $ehSsd }
                 $st = Get-StatsFase 'Teste de SSD/HD'
                 if ($null -ne $st.DiscoTempMax -and $st.DiscoTempMax -ge 75) { Add-Achado ATENCAO 'Temperatura' ('SSD/HD chegou a {0:N0} °C durante o teste' -f $st.DiscoTempMax) 'SSD NVMe acima de ~75 °C reduz velocidade (throttling). Dissipador ou ventilação.' }
 
@@ -2377,11 +2556,13 @@ function Start-Diagnostico {
             } else {
                 Add-Achado INFO 'Teste de disco' 'Teste de disco pulado: pouco espaço livre' ''
             }
+            Stop-Etapa
         }
 
         Test-Cancelado
         # --- RAM ---
         if (-not $SemRAM) {
+            Start-Etapa 'RAM'
             $os = Get-CimInstance Win32_OperatingSystem
             $livreMB = [int64]($os.FreePhysicalMemory / 1KB)
             $alvo = [int64]($livreMB * 0.75) - 512
@@ -2403,39 +2584,53 @@ function Start-Diagnostico {
             } else {
                 Add-Achado INFO 'Memória RAM' 'Teste de RAM pulado: pouca memória livre' ''
             }
+            Stop-Etapa
         }
 
         Test-Cancelado
         # --- CPU ---
         if (-not $SemCPU) {
+            Start-Etapa 'CPU'
             Invoke-Fase -Nome 'Estresse do processador' -Segundos $tempos.CPU `
-                -Iniciar { [DiagCpu]::Start($nThreads) } -Parar { [DiagCpu]::Stop() } `
-                -Status { 'cálculos {0:N0} erros {1}' -f [DiagCpu]::Iterations, [DiagCpu]::Errors }
+                -Iniciar { Start-CpuStress $tempos.CPU $nThreads } -Parar { $script:CpuFim = Get-CpuStress; Stop-CpuStress } `
+                -Status { $c = Get-CpuStress; '{0} · {1} threads · cálculos {2:N0} · erros {3}' -f $c.Modo, $nThreads, $c.It, $c.Err }
             $st = Get-StatsFase 'Estresse do processador'
-            if ([DiagCpu]::Errors -gt 0) {
+            $cf = $script:CpuFim
+            if ($cf.Err -gt 0) {
                 $script:Flags.CpuErros = $true
-                Add-Achado CRITICO 'Processador' ('O processador ERROU {0} cálculo(s) sob carga' -f [DiagCpu]::Errors) 'Instabilidade: overclock/undervolt, tensão, superaquecimento, fonte ou CPU/placa-mãe com defeito.'
+                Add-Achado CRITICO 'Processador' ('O processador ERROU {0} cálculo(s) sob carga ({1})' -f $cf.Err, $cf.Modo) 'Instabilidade: overclock/undervolt, tensão, superaquecimento, fonte ou CPU/placa-mãe com defeito.'
             } else {
-                Add-Achado OK 'Processador' ('Estresse do processador sem erros de cálculo ({0:N0} verificações)' -f [DiagCpu]::Iterations)
+                Add-Achado OK 'Processador' ('Estresse do processador sem erros de cálculo ({0:N0} verificações, modo {1})' -f $cf.It, $cf.Modo)
             }
             Test-TempCpu $st.CpuTempMax 'sob carga máxima'
             Test-Throttling 'Estresse do processador'
             if ($null -ne $st.CpuPowerMax) { $script:Inv['Consumo da CPU (máx.)'] = '{0:N0} W' -f $st.CpuPowerMax }
+            Stop-Etapa
         }
 
         Test-Cancelado
         # --- VRAM ---
-        if (-not $SemVRAM) { Invoke-Seguro 'Teste de VRAM' { Invoke-TesteVram $tempos.VRAM } }
+        if (-not $SemVRAM) {
+            Start-Etapa 'VRAM'
+            if ($Modo -eq 'PlacaVideo' -and $script:TesteGPU -eq 'Gradual') { Invoke-Seguro 'Teste de VRAM gradual' { Invoke-TesteVram $tempos.VRAM -Gradual } }
+            else { Invoke-Seguro 'Teste de VRAM' { Invoke-TesteVram $tempos.VRAM } }
+            Stop-Etapa
+        }
 
         Test-Cancelado
         # --- GPU ---
         if (-not $SemGPU) {
+            Start-Etapa 'GPU'
             $okGpu = $false
+            $script:GpuFaseIni = Get-Date
             Invoke-Fase -Nome 'Estresse da placa de vídeo' -Segundos $tempos.GPU `
                 -Iniciar { $script:okGpuIni = Start-GpuStress $tempos.GPU; if ($script:okGpuIni) { Wait-Ms 4000 } } `
                 -Parar { Stop-GpuStress } `
                 -Terminou { -not $script:okGpuIni } `
-                -Status { if ($script:GpuFalhaMsg) { 'FALHA' } else { 'teste WebGL' } }
+                -Status {
+                if ((Test-Extra 'PCIe') -and -not $script:PcieMedido -and ((Get-Date) - $script:GpuFaseIni).TotalSeconds -ge 20) { $script:PcieCarga = @(Get-PcieLinks | Where-Object { $_.Tipo -eq 'GPU' }); $script:PcieMedido = $true }
+                if ($script:GpuFalhaMsg) { 'FALHA' } else { 'teste WebGL' }
+            }
             $okGpu = $script:okGpuIni
             if (-not $okGpu) {
                 Add-Achado INFO 'Placa de vídeo' 'Teste de GPU não executado: Edge/Chrome não encontrado' ''
@@ -2457,20 +2652,22 @@ function Start-Diagnostico {
                 Test-TempGpu $st 'sob carga máxima'
                 if ($null -eq $st.GpuTempMax) { Add-Achado INFO 'Temperatura' 'Temperatura da placa de vídeo não disponível' 'Vídeo integrado normalmente não informa temperatura separada.' }
             }
+            Stop-Etapa
         }
 
         Test-Cancelado
         # --- Combinado ---
         if ($pesos.Contains('Combo') -and $script:okGpuIni) {
+            Start-Etapa 'Combo'
             Invoke-Fase -Nome 'Teste combinado CPU+GPU' -Segundos $tempos.Combo `
-                -Iniciar { [DiagCpu]::Start($nThreads); [void](Start-GpuStress $tempos.Combo); Wait-Ms 3000 } `
-                -Parar { [DiagCpu]::Stop(); Stop-GpuStress } `
-                -Status { 'erros CPU {0}' -f [DiagCpu]::Errors }
+                -Iniciar { Start-CpuStress $tempos.Combo $nThreads; [void](Start-GpuStress $tempos.Combo); Wait-Ms 3000 } `
+                -Parar { $script:CpuFim = Get-CpuStress; Stop-CpuStress; Stop-GpuStress } `
+                -Status { 'erros CPU {0}' -f (Get-CpuStress).Err }
             $st = Get-StatsFase 'Teste combinado CPU+GPU'
             $f = $script:Fases[$script:Fases.Count - 1]
-            if ([DiagCpu]::Errors -gt 0) {
+            if ($script:CpuFim.Err -gt 0) {
                 $script:Flags.CpuErros = $true
-                Add-Achado CRITICO 'Processador' ('Erros de cálculo no teste combinado: {0}' -f [DiagCpu]::Errors) 'Instável com carga total do sistema: suspeita de fonte ou tensão.'
+                Add-Achado CRITICO 'Processador' ('Erros de cálculo no teste combinado: {0}' -f $script:CpuFim.Err) 'Instável com carga total do sistema: suspeita de fonte ou tensão.'
             }
             Test-TempCpu $st.CpuTempMax 'no teste combinado'
             Test-TempGpu $st 'no teste combinado'
@@ -2479,7 +2676,20 @@ function Start-Diagnostico {
                 if ($null -ne $st.CpuPowerMax -or $null -ne $st.GpuPowerMax) { $pot = 'Consumo medido: CPU {0}, GPU {1}.' -f (Fmt $st.CpuPowerMax ' W'), (Fmt $st.GpuPowerMax ' W') }
                 Add-Achado OK 'Energia' ('O sistema aguentou CPU + GPU em carga máxima por {0} sem desligar' -f (Format-Duracao ($f.Fim - $f.Inicio).TotalSeconds)) "$pot Bom sinal para a fonte (não descarta falha intermitente)."
             }
+            Stop-Etapa
         }
+
+        Test-Cancelado
+        # --- Vigia ---
+        if ($Modo -eq 'Vigia') { Start-Etapa 'Vigia'; Invoke-Seguro 'Modo vigia' { Invoke-Vigia $tempos.Vigia }; Stop-Etapa }
+
+        Test-Cancelado
+        # --- Bateria ---
+        if ((Test-Extra 'Bateria') -and $script:TemBateria) { Start-Etapa 'Bateria'; Invoke-Seguro 'Teste de bateria' { Invoke-TesteBateria 10 }; Stop-Etapa }
+
+        # --- Avaliações finais dos extras ---
+        if (Test-Extra 'Tensoes') { Invoke-Seguro 'Tensões' { Test-Tensoes }; Invoke-Seguro 'Ventoinhas' { Test-Ventoinhas } }
+        if (Test-Extra 'PCIe') { Invoke-Seguro 'PCIe' { Test-Pcie }; Invoke-Seguro 'Overclock' { Test-Overclock } }
 
         Test-Cancelado
         Invoke-Seguro 'Eventos durante o teste' { Test-EventosDuranteTeste }
@@ -2487,278 +2697,1547 @@ function Start-Diagnostico {
     }
     finally {
         try { [DiagCpu]::Stop() } catch {}
+        try { Stop-CpuStress } catch {}
+        try { [DiagLat]::Stop() } catch {}
         try { [DiagMem]::Free() } catch {}
         try { [DiagDisk]::Stop() } catch {}
         try { Stop-GpuStress } catch {}
         try { Stop-MemtestVulkan } catch {}
         try { [DiagSys]::ManterAcordado($false) } catch {}
         try { if ($script:LHM) { $script:LHM.Close(); $script:LHM = $null } } catch {}
-        if ($script:PawnInstalado) { try { Uninstall-PawnIO } catch {}; $script:PawnInstalado = $false }
+        if ($script:PawnInstalado -and -not (Get-Config).ManterPawnIO) { try { Uninstall-PawnIO } catch {}; $script:PawnInstalado = $false }
         if (-not $script:Concluido) { Add-Achado INFO 'Execução' $(if ($script:CancelarSolicitado) { 'Teste interrompido pelo usuário - relatório parcial' } else { 'Teste interrompido antes do fim - relatório parcial' }) '' }
         try { Get-Conclusoes; New-Relatorio } catch { Write-Host "Erro ao gerar relatório: $($_.Exception.Message)" -ForegroundColor Red }
+        try { Save-Resumo } catch {}
         Save-Estado $(if ($script:Concluido) { 'Concluido' } else { 'Interrompido' })
         if (-not $NaoAbrir -and (Test-Path $ArqHtml)) { Start-Process $ArqHtml }
+        if ($script:Concluido -and (Test-Extra 'RamBoot')) { try { Request-RamBoot } catch {} }
     }
 
 }
 
+
 # ---------------------------------------------------------------------------
-#  Interface gráfica
+#  Extras (versão 2.0)
+# ---------------------------------------------------------------------------
+$ExtrasInfo = [ordered]@{
+    Tensoes     = @{ Nome = 'Tensões e ventoinhas'; Desc = 'fonte +12V/+5V/+3,3V e RPM' }
+    AVX         = @{ Nome = 'CPU pesado (AVX2)'; Desc = 'esquenta como o Prime95' }
+    Latencia    = @{ Nome = 'Latência (travadinhas)'; Desc = '40 s em repouso' }
+    PCIe        = @{ Nome = 'PCIe, XMP e overclock'; Desc = 'slot e perfis de clock' }
+    SSD4K       = @{ Nome = 'SSD 4K aleatório'; Desc = 'estilo CrystalDiskMark' }
+    RamBoot     = @{ Nome = 'RAM completa no boot'; Desc = 'agenda e reinicia no fim' }
+    Bateria     = @{ Nome = 'Bateria real (notebook)'; Desc = 'descarga de 10 min' }
+    AntesDepois = @{ Nome = 'Antes e depois'; Desc = 'compara com o último teste' }
+}
+$script:Extras = @{}
+function Set-ExtrasPadrao { foreach ($k in $ExtrasInfo.Keys) { $script:Extras[$k] = ($k -eq 'AntesDepois') } }
+function Set-ExtrasTudo { foreach ($k in $ExtrasInfo.Keys) { $script:Extras[$k] = $true } }
+function Test-Extra([string]$k) { return [bool]$script:Extras[$k] }
+Set-ExtrasPadrao
+
+function Get-Ferramenta([string]$nome) {
+    $p = Join-Path $ToolsDir $nome
+    if (Test-Path $p) { return $p }
+    try {
+        Write-Host "   Baixando $nome..." -ForegroundColor Gray
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri "$RepoRaw/ferramentas/$nome" -OutFile $p -UseBasicParsing -TimeoutSec 90 -ErrorAction Stop
+        Unblock-File $p -ErrorAction SilentlyContinue
+        return $p
+    } catch { return $null }
+}
+
+# ---- Configuração (dados da empresa para o laudo, PawnIO) ----
+$ArqConfig = Join-Path $Base 'config.json'
+function Get-Config {
+    $c = $null
+    try { if (Test-Path $ArqConfig) { $c = Get-Content $ArqConfig -Raw -Encoding UTF8 | ConvertFrom-Json } } catch {}
+    $o = [ordered]@{ EmpresaNome = ''; EmpresaTelefone = ''; EmpresaEndereco = ''; Logo = ''; Tecnico = 'Danilo Américo'; ManterPawnIO = $false }
+    if ($c) { foreach ($k in @($o.Keys)) { if ($null -ne $c.$k) { $o[$k] = $c.$k } } }
+    return $o
+}
+function Save-Config($o) { try { ($o | ConvertTo-Json) | Set-Content $ArqConfig -Encoding UTF8 } catch {} }
+
+# ---- Etapas (barra de progresso por etapa) ----
+$NomesEtapa = @{
+    Repouso = 'Repouso'; Latencia = 'Latência'; Coleta = 'Logs e SMART'; SSD = 'SSD'; RAM = 'RAM'; CPU = 'CPU'
+    VRAM = 'VRAM'; GPU = 'GPU'; Combo = 'CPU+GPU'; Vigia = 'Vigia'; Bateria = 'Bateria'
+}
+function Start-Etapa([string]$k) {
+    $script:EtapaAtual = $k
+    $script:EtapaIniAchados = $script:Achados.Count
+    $i = [array]::IndexOf([string[]]@($script:PlanoEtapas), $k)
+    $script:EtapaIdx = $i
+    if ($script:Gui -and $i -ge 0) { $script:G.etapas.Estado($i, 4); [System.Windows.Forms.Application]::DoEvents() }
+}
+function Stop-Etapa {
+    $k = $script:EtapaAtual
+    if (-not $k) { return }
+    $pior = 1
+    for ($j = $script:EtapaIniAchados; $j -lt $script:Achados.Count; $j++) {
+        switch ($script:Achados[$j].Nivel) { 'CRITICO' { $pior = 3 } 'ATENCAO' { if ($pior -lt 2) { $pior = 2 } } }
+    }
+    $script:EstadoEtapa[$k] = $pior
+    $i = [array]::IndexOf([string[]]@($script:PlanoEtapas), $k)
+    if ($script:Gui -and $i -ge 0) { $script:G.etapas.Estado($i, $pior) }
+    $script:EtapaAtual = $null
+}
+
+# ---- Resultados PASS/FAIL (quadros no topo do relatório) ----
+function Set-PassFail([string]$nome, $r) {
+    $script:PassFail[$nome] = $r
+}
+function Get-HtmlPassFail {
+    $sb = ''
+    foreach ($k in $script:PassFail.Keys) {
+        $r = $script:PassFail[$k]
+        $cls = @{ PASS = 'ok'; FAIL = 'crit' }["$($r.Resultado)"]; if (-not $cls) { $cls = 'aten' }
+        $sb += ("<div class='pf {0}'><span>{1}</span><b>{2}</b></div><div class='det' style='margin:-10px 0 16px'>{3} &middot; método: {4}</div>" -f $cls, (HtmlEnc $k.ToUpper()), $r.Resultado, (HtmlEnc $r.Detalhe), (HtmlEnc $r.Metodo))
+    }
+    return $sb
+}
+
+# ---- Tensões e ventoinhas ----
+$Trilhos = @(
+    @{ P = 'V12'; Nome = '+12V'; Nom = 12.0 },
+    @{ P = 'V5'; Nome = '+5V'; Nom = 5.0 },
+    @{ P = 'V33'; Nome = '+3,3V'; Nom = 3.3 }
+)
+function Test-Tensoes {
+    $a = $script:Amostras.ToArray()
+    $algum = $false
+    foreach ($t in $Trilhos) {
+        $vals = @($a | Where-Object { $null -ne $_.($t.P) -and $_.($t.P) -gt 0.5 })
+        if ($vals.Count -lt 3) { continue }
+        $algum = $true
+        $min = ($vals | Sort-Object { $_.($t.P) } | Select-Object -First 1)
+        $max = ($vals | Measure-Object $t.P -Maximum).Maximum
+        $vmin = [double]$min.($t.P)
+        $rep = @($vals | Where-Object { $_.Fase -eq 'Repouso' })
+        $base = $(if ($rep.Count) { ($rep | Measure-Object $t.P -Average).Average } else { $max })
+        $lo = $t.Nom * 0.95; $hi = $t.Nom * 1.05
+        $faixa = '{0:N2}–{1:N2} V' -f $vmin, $max
+        $script:Inv["Tensão $($t.Nome)"] = $faixa
+        if ($vmin -lt $lo -or $max -gt $hi) {
+            $script:Flags.FonteRuim = $true
+            Add-Achado CRITICO 'Fonte' ("{0} fora do padrão ATX: {1} (limite {2:N2}–{3:N2} V)" -f $t.Nome, $faixa, $lo, $hi) ("Menor valor durante: {0}. Fonte fraca/defeituosa (capacitores), cabo ou conector com mau contato. Leitura da placa-mãe (±2%)." -f $min.Fase)
+        } elseif ($base -gt 0 -and (($base - $vmin) / $base) -ge 0.03) {
+            Add-Achado ATENCAO 'Fonte' ("{0} cai {1:N1}% sob carga ({2:N2} → {3:N2} V)" -f $t.Nome, (($base - $vmin) / $base * 100), $base, $vmin) ("Dentro do limite, mas a queda é grande (durante: {0}). Fonte trabalhando no limite." -f $min.Fase)
+        } else {
+            Add-Achado OK 'Fonte' ("{0} estável: {1}" -f $t.Nome, $faixa)
+        }
+    }
+    if (-not $algum) {
+        Add-Achado INFO 'Fonte' 'Tensões da fonte não disponíveis neste PC' 'A placa-mãe não informa +12V/+5V/+3,3V (comum em notebooks e placas de marca, ou sem o driver PawnIO).'
+    }
+}
+
+function Test-Ventoinhas {
+    $a = $script:Amostras.ToArray()
+    $nomes = @{}
+    foreach ($s in $a) { if ($s.Fans) { foreach ($k in $s.Fans.Keys) { $nomes[$k] = $true } } }
+    $resumo = @()
+    $rep = @($a | Where-Object { $_.Fase -eq 'Repouso' })
+    $cpuRep = ($rep | Where-Object { $null -ne $_.CpuTemp } | Measure-Object CpuTemp -Average).Average
+    $cpuMax = ($a | Where-Object { $null -ne $_.CpuTemp } | Measure-Object CpuTemp -Maximum).Maximum
+    $aqueceu = ($cpuRep -and $cpuMax -and ($cpuMax - $cpuRep) -ge 20)
+    $acelerou = $false
+    foreach ($n in $nomes.Keys) {
+        $v = @($a | Where-Object { $_.Fans -and $_.Fans.ContainsKey($n) } | ForEach-Object { [double]$_.Fans[$n] })
+        if (-not $v.Count) { continue }
+        $mx = ($v | Measure-Object -Maximum).Maximum
+        if ($mx -gt 0) { $resumo += ('{0} {1:N0} rpm' -f $n, $mx) }
+        $vr = @($rep | Where-Object { $_.Fans -and $_.Fans.ContainsKey($n) } | ForEach-Object { [double]$_.Fans[$n] })
+        $mr = $(if ($vr.Count) { ($vr | Measure-Object -Average).Average } else { 0 })
+        if ($mr -gt 0 -and $mx -ge $mr * 1.15) { $acelerou = $true }
+        if ($mx -gt 0) {
+            $idx = -1; for ($i = 0; $i -lt $v.Count; $i++) { if ($v[$i] -gt 0) { $idx = $i; break } }
+            $depois = @($v | Select-Object -Skip ([Math]::Max(0, $idx)))
+            if ($idx -ge 0 -and @($depois | Where-Object { $_ -eq 0 }).Count -ge 3 -and $n -match 'CPU|Fan #1') {
+                Add-Achado CRITICO 'Ventoinhas' "Ventoinha '$n' parou durante o teste" 'Ventoinha travando, rolamento gasto ou conector com mau contato.'
+            }
+        } elseif ($n -match 'CPU') {
+            Add-Achado ATENCAO 'Ventoinhas' "Ventoinha '$n' com 0 RPM o tempo todo" 'Parada, desconectada, ou ligada em outro conector que não o CPU_FAN.'
+        }
+    }
+    $gpuFanZero = @($a | Where-Object { $null -ne $_.GpuTemp -and $_.GpuTemp -ge 72 -and $null -ne $_.GpuFan -and $_.GpuFan -eq 0 }).Count
+    if ($gpuFanZero -ge 3) { Add-Achado CRITICO 'Ventoinhas' 'Ventoinha da placa de vídeo parada com a GPU acima de 72 °C' 'Ventoinha da placa travada ou com defeito (o modo zero-RPM só vale em temperatura baixa).' }
+    $gf = @($a | Where-Object { $null -ne $_.GpuFan } | Measure-Object GpuFan -Maximum)
+    if ($gf.Count -and $gf.Maximum -gt 0) { $resumo += ('GPU {0:N0} rpm' -f $gf.Maximum) }
+    if ($resumo.Count) {
+        $script:Inv['Ventoinhas (máx.)'] = $resumo -join ', '
+        if ($aqueceu -and -not $acelerou -and $nomes.Count) { Add-Achado ATENCAO 'Ventoinhas' 'As ventoinhas não aceleraram quando o processador esquentou' 'Curva de ventoinha desligada/limitada na BIOS ou controle quebrado.' }
+        elseif ($nomes.Count) { Add-Achado OK 'Ventoinhas' ('Ventoinhas funcionando ({0})' -f ($resumo -join ', ')) }
+    } else {
+        Add-Achado INFO 'Ventoinhas' 'RPM das ventoinhas não disponível neste PC' 'Notebooks e algumas placas não informam a rotação.'
+    }
+}
+
+# ---- PCIe, XMP e overclock ----
+function Get-PcieLinks {
+    $lista = @()
+    $gen = @{ 1 = 'Gen1'; 2 = 'Gen2'; 3 = 'Gen3'; 4 = 'Gen4'; 5 = 'Gen5'; 6 = 'Gen6' }
+    try {
+        $devs = @(Get-PnpDevice -PresentOnly -ErrorAction Stop | Where-Object { $_.InstanceId -like 'PCI\*' -and ($_.Class -eq 'Display' -or "$($_.FriendlyName)" -match 'NVM') })
+        foreach ($d in $devs) {
+            $pr = @{}
+            foreach ($p in @(Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName 'DEVPKEY_PciDevice_CurrentLinkSpeed', 'DEVPKEY_PciDevice_CurrentLinkWidth', 'DEVPKEY_PciDevice_MaxLinkSpeed', 'DEVPKEY_PciDevice_MaxLinkWidth' -ErrorAction SilentlyContinue)) { $pr[$p.KeyName] = $p.Data }
+            if (-not $pr['DEVPKEY_PciDevice_CurrentLinkWidth']) { continue }
+            $lista += [pscustomobject]@{
+                Nome = "$($d.FriendlyName)"; Tipo = $(if ($d.Class -eq 'Display') { 'GPU' } else { 'NVMe' })
+                GenAtual = [int]$pr['DEVPKEY_PciDevice_CurrentLinkSpeed']; GenMax = [int]$pr['DEVPKEY_PciDevice_MaxLinkSpeed']
+                LarguraAtual = [int]$pr['DEVPKEY_PciDevice_CurrentLinkWidth']; LarguraMax = [int]$pr['DEVPKEY_PciDevice_MaxLinkWidth']
+                Texto = '{0} x{1} (suporta {2} x{3})' -f $gen[[int]$pr['DEVPKEY_PciDevice_CurrentLinkSpeed']], $pr['DEVPKEY_PciDevice_CurrentLinkWidth'], $gen[[int]$pr['DEVPKEY_PciDevice_MaxLinkSpeed']], $pr['DEVPKEY_PciDevice_MaxLinkWidth']
+            }
+        }
+    } catch {}
+    return $lista
+}
+
+function Test-Pcie {
+    $ocioso = @($script:PcieRepouso)
+    $carga = @($script:PcieCarga)
+    foreach ($d in $ocioso) {
+        $script:Inv["PCIe $($d.Tipo)"] = "$($d.Nome): $($d.Texto)"
+        if ($d.LarguraMax -gt 0 -and $d.LarguraAtual -lt $d.LarguraMax) {
+            Add-Achado ATENCAO 'PCIe' ("{0} rodando em x{1} (suporta x{2})" -f $d.Nome, $d.LarguraAtual, $d.LarguraMax) 'Slot secundário, placa mal encaixada, sujeira nos contatos, riser/extensor, ou limite da placa-mãe/CPU. Confira o slot e limpe o conector.'
+        }
+    }
+    foreach ($d in $carga) {
+        if ($d.GenMax -gt 0 -and $d.GenAtual -lt $d.GenMax -and $d.GenAtual -le 2) {
+            Add-Achado ATENCAO 'PCIe' ("{0} em Gen{1} mesmo sob carga (suporta Gen{2})" -f $d.Nome, $d.GenAtual, $d.GenMax) 'Riser/extensor, slot com problema ou BIOS limitando a geração do PCIe.'
+        }
+    }
+    if ($ocioso.Count -and -not @($script:Achados | Where-Object { $_.Categoria -eq 'PCIe' }).Count) {
+        Add-Achado OK 'PCIe' ('Links PCIe na largura correta: ' + (($ocioso | ForEach-Object { "$($_.Tipo) x$($_.LarguraAtual)" }) -join ', '))
+    }
+}
+
+function Test-Overclock {
+    $mods = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue)
+    foreach ($m in $mods) {
+        if ($m.ConfiguredClockSpeed -and $m.Speed -and $m.ConfiguredClockSpeed -gt $m.Speed) {
+            $txt = 'Memória a {0} MT/s, acima do padrão do pente ({1} MT/s): perfil XMP/DOCP ou overclock ativo' -f $m.ConfiguredClockSpeed, $m.Speed
+            if ($script:Flags.RamErros -or $script:Flags.BsodRam -or $script:Flags.WheaFatal) { Add-Achado ATENCAO 'Overclock' $txt 'Com erros de memória/tela azul, desative o XMP na BIOS e teste de novo.' }
+            else { Add-Achado INFO 'Overclock' $txt 'Se houver instabilidade, o primeiro teste é desativar o XMP.' }
+            break
+        }
+    }
+    $bus = @($script:Amostras.ToArray() | Where-Object { $null -ne $_.BusClock } | Measure-Object BusClock -Average)
+    if ($bus.Count -and $bus.Average -gt 101.5) { Add-Achado ATENCAO 'Overclock' ('Clock base do processador (BCLK) alterado: {0:N1} MHz' -f $bus.Average) 'Overclock pelo BCLK afeta CPU, RAM e PCIe. Volte para 100 MHz na BIOS ao diagnosticar.' }
+    $ferr = @{ 'MSIAfterburner' = 'MSI Afterburner'; 'ThrottleStop' = 'ThrottleStop'; 'XtuService' = 'Intel XTU'; 'PerfTune' = 'Intel XTU'; 'AMDRyzenMasterDriver' = 'AMD Ryzen Master'; 'RyzenMaster' = 'AMD Ryzen Master'; 'PrecisionX_x64' = 'EVGA Precision'; 'GPUTweakII' = 'ASUS GPU Tweak'; 'GPUTweakIII' = 'ASUS GPU Tweak' }
+    $achou = @()
+    foreach ($k in $ferr.Keys) { if (Get-Process -Name $k -ErrorAction SilentlyContinue) { $achou += $ferr[$k] } }
+    if ($achou.Count) { Add-Achado INFO 'Overclock' ('Ferramenta de overclock/undervolt aberta: {0}' -f (($achou | Select-Object -Unique) -join ', ')) 'Perfis de clock/tensão aplicados por ela podem causar instabilidade. Para diagnóstico, feche e restaure o padrão.' }
+}
+
+# ---- Latência ----
+function Invoke-TesteLatencia {
+    $script:DpcAmostras = New-Object System.Collections.Generic.List[double]
+    Invoke-Fase -Nome 'Latência (travadinhas)' -Segundos 40 `
+        -Iniciar { [DiagLat]::Start() } -Parar { [DiagLat]::Stop() } `
+        -Status {
+        try { $p = Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -ErrorAction Stop; $script:DpcAmostras.Add([double]$p.PercentDPCTime + [double]$p.PercentInterruptTime) } catch {}
+        'pico {0:N1} ms · acima de 4 ms: {1}' -f [DiagLat]::MaxMs, [DiagLat]::Acima4
+    }
+    $max = [DiagLat]::MaxMs; $a4 = [DiagLat]::Acima4; $a10 = [DiagLat]::Acima10
+    $dpc = $(if ($script:DpcAmostras.Count) { ($script:DpcAmostras | Measure-Object -Average).Average } else { $null })
+    $script:LatenciaMax = $max
+    $txt = 'pico {0:N1} ms, média {1:N2} ms, {2} picos acima de 4 ms{3}' -f $max, [DiagLat]::AvgMs, $a4, $(if ($null -ne $dpc) { (', DPC+interrupções {0:N1}% da CPU' -f $dpc) } else { '' })
+    $script:Inv['Latência'] = $txt
+    $dica = 'Causa travadinhas, áudio estalando e mouse engasgando. Para achar o driver culpado use o LatencyMon (os mais comuns: Wi-Fi, placa de som, ACPI/gerenciamento de energia, driver de vídeo).'
+    if ($a10 -ge 3 -or ($null -ne $dpc -and $dpc -ge 5)) { Add-Achado ATENCAO 'Latência' "Latência ALTA: $txt" $dica; $script:Flags.Latencia = $true }
+    elseif ($a4 -ge 5 -or ($null -ne $dpc -and $dpc -ge 2)) { Add-Achado ATENCAO 'Latência' "Latência um pouco alta: $txt" $dica; $script:Flags.Latencia = $true }
+    else { Add-Achado OK 'Latência' "Latência normal: $txt" }
+}
+
+# ---- CPU: estresse padrão (C#) ou pesado (AVX2, programa nativo) ----
+function Start-CpuStress([int]$seg, [int]$threads) {
+    $script:CpuModoAvx = $false
+    if (Test-Extra 'AVX') {
+        $exe = Get-Ferramenta 'avx_stress.exe'
+        if ($exe) {
+            try { [DiagProc]::Start($exe, (Split-Path $exe), ('{0} {1}' -f ($seg + 30), $threads)); $script:CpuModoAvx = $true } catch {}
+        }
+    }
+    if (-not $script:CpuModoAvx) { [DiagCpu]::Start($threads) }
+}
+function Stop-CpuStress {
+    if ($script:CpuModoAvx) {
+        try { $id = [DiagProc]::Pid; if ($id -gt 0) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } } catch {}
+        Get-Process -Name 'avx_stress' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    } else { [DiagCpu]::Stop() }
+}
+function Get-CpuStress {
+    if ($script:CpuModoAvx) {
+        $l = [DiagProc]::Lines() | Where-Object { $_ -match 'it=(\d+) err=(\d+) modo=(\w+)' } | Select-Object -Last 1
+        if ($l -and $l -match 'it=(\d+) err=(\d+) modo=(\w+)') { return [pscustomobject]@{ It = [int64]$Matches[1]; Err = [int64]$Matches[2]; Modo = $Matches[3].ToUpper() } }
+        return [pscustomobject]@{ It = 0; Err = 0; Modo = 'AVX' }
+    }
+    return [pscustomobject]@{ It = [DiagCpu]::Iterations; Err = [DiagCpu]::Errors; Modo = 'padrão' }
+}
+
+# ---- SSD 4K ----
+function Test-Ssd4k([bool]$ehSsd) {
+    $r = [DiagDisk]::R4kMBps; $w = [DiagDisk]::W4kMBps
+    if ($r -le 0 -and $w -le 0) { return }
+    $txt = 'Leitura 4K {0:N1} MB/s ({1:N0} IOPS), escrita 4K {2:N1} MB/s ({3:N0} IOPS); latência de escrita 99% {4:N1} ms, pico {5:N0} ms' -f $r, [DiagDisk]::R4kIops, $w, [DiagDisk]::W4kIops, [DiagDisk]::W4kP99, [DiagDisk]::W4kMax
+    $script:Inv['Disco 4K (fila 1)'] = $txt
+    $script:Resumo4k = @{ R = $r; W = $w }
+    if (-not $ehSsd) { Add-Achado INFO 'SSD 4K' $txt 'HD mecânico costuma ficar abaixo de 1-2 MB/s em 4K: por isso trava ao abrir programas.'; return }
+    if ($r -lt 15 -or $w -lt 15) { Add-Achado ATENCAO 'SSD 4K' "SSD lento em arquivos pequenos: $txt" 'Esperado para SSD: acima de ~20-25 MB/s. SSD sem DRAM/QLC, cheio, sem TRIM, em modo IDE ou com firmware antigo. É o que mais pesa no dia a dia.' }
+    elseif ([DiagDisk]::W4kP99 -gt 50 -or [DiagDisk]::W4kMax -gt 300) { Add-Achado ATENCAO 'SSD 4K' "SSD com picos de atraso na escrita: $txt" 'Picos assim causam travadinhas de alguns segundos. Típico de SSD sem cache cheio ou superaquecendo.' }
+    else { Add-Achado OK 'SSD 4K' $txt }
+}
+
+# ---- RAM completa no boot (Diagnóstico de Memória do Windows) ----
+$ArqRamBoot = Join-Path $RelRoot '.ram_boot.json'
+function Request-RamBoot {
+    $msg = 'Agendar o teste COMPLETO de memória RAM? O Windows reinicia, testa 100% da RAM fora do Windows (10-20 min) e volta sozinho. Depois rode o DiagPC de novo para ver o resultado (PASS/FAIL).' + "`n`n" + 'Dica: na tela azul do teste, F1 permite escolher o modo Estendido (mais completo e mais demorado).' + "`n`n" + 'Reiniciar agora?'
+    $ok = $false
+    if ($script:Gui) { $ok = ("$([Windows.Forms.MessageBox]::Show($msg, 'DiagPC - RAM no boot', 'YesNo', 'Question'))" -eq 'Yes') }
+    else { Write-Host ''; Write-Host ('   ' + ($msg -replace "`n`n", "`n   ")) -ForegroundColor White; $ok = Read-SimNao 'Agendar e reiniciar agora?' $false }
+    if (-not $ok) { return }
+    try { (@{ Agendado = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss'); Pasta = $script:PastaRel } | ConvertTo-Json) | Set-Content $ArqRamBoot -Encoding UTF8 } catch {}
+    $r = & bcdedit.exe /bootsequence '{memdiag}' 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host '   Teste de RAM agendado. Reiniciando em 10 segundos...' -ForegroundColor Yellow
+        & shutdown.exe /r /t 10 /c 'DiagPC: reiniciando para o teste completo de memoria RAM' | Out-Null
+    } else {
+        Write-Host "   Não foi possível agendar pelo bcdedit ($r). Abrindo o Diagnóstico de Memória do Windows." -ForegroundColor Yellow
+        Start-Process mdsched.exe
+    }
+}
+function Test-RamBootResultado {
+    if (-not (Test-Path $ArqRamBoot)) { return }
+    $e = $null; try { $e = Get-Content $ArqRamBoot -Raw | ConvertFrom-Json } catch {}
+    if (-not $e) { return }
+    $desde = ConvertTo-Data $e.Agendado
+    $ev = @(Get-Eventos 'System' 'Microsoft-Windows-MemoryDiagnostics-Results' $null $desde) | Sort-Object TimeCreated -Descending | Select-Object -First 1
+    if (-not $ev) {
+        Add-Achado INFO 'Memória RAM' ('Teste de RAM no boot agendado em {0:dd/MM HH:mm} ainda sem resultado' -f $desde) 'Ele roda no próximo reinício. Se já reiniciou, o teste pode ter sido cancelado (ESC) ou pulado.'
+        return
+    }
+    $nome = 'Memória RAM (teste no boot)'
+    if ($ev.Id -eq 1202) {
+        $script:Flags.RamErros = $true
+        Set-PassFail $nome ([pscustomobject]@{ Resultado = 'FAIL'; Metodo = 'Diagnóstico de Memória do Windows'; Detalhe = ('Erros de hardware encontrados em {0:dd/MM HH:mm}. Teste um pente por vez para achar o defeituoso.' -f $ev.TimeCreated) })
+        Add-Achado CRITICO 'Memória RAM' 'Teste completo de RAM no boot: FAIL (erros encontrados)' 'Pente com defeito, mal encaixado, slot ou XMP instável.'
+    } else {
+        Set-PassFail $nome ([pscustomobject]@{ Resultado = 'PASS'; Metodo = 'Diagnóstico de Memória do Windows'; Detalhe = ('Nenhum erro em 100% da RAM ({0:dd/MM HH:mm}).' -f $ev.TimeCreated) })
+        Add-Achado OK 'Memória RAM' 'Teste completo de RAM no boot: PASS'
+    }
+    Remove-Item $ArqRamBoot -Force -ErrorAction SilentlyContinue
+}
+
+# ---- Bateria real (descarga) ----
+function Get-BateriaWmi {
+    try {
+        $b = Get-CimInstance -Namespace root/wmi -ClassName BatteryStatus -ErrorAction Stop | Select-Object -First 1
+        $f = Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1
+        $w = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1
+        return [pscustomobject]@{ Restante = [double]$b.RemainingCapacity; Taxa = [double]$b.DischargeRate; Volt = [double]$b.Voltage / 1000; Descarregando = [bool]$b.Discharging; Tomada = [bool]$b.PowerOnline; Cheia = [double]$f.FullChargedCapacity; Pct = [double]$w.EstimatedChargeRemaining }
+    } catch { return $null }
+}
+function Invoke-TesteBateria([int]$minutos) {
+    if (-not (Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue)) { Add-Achado INFO 'Bateria' 'Teste de bateria pulado: este PC não tem bateria' ''; return }
+    $msg = 'Teste de bateria real: DESCONECTE O CARREGADOR agora. O DiagPC vai medir o consumo e a autonomia por ' + $minutos + ' minutos com uso leve. Clique OK depois de tirar da tomada.'
+    if ($script:Gui) { if ("$([Windows.Forms.MessageBox]::Show($msg, 'DiagPC - bateria', 'OKCancel', 'Information'))" -ne 'OK') { Add-Achado INFO 'Bateria' 'Teste de bateria cancelado' ''; return } }
+    else { Write-Host "   $msg" -ForegroundColor Yellow; Read-Host '   ENTER para continuar' | Out-Null }
+    $lim = (Get-Date).AddSeconds(90)
+    do { $b = Get-BateriaWmi; if ($b -and $b.Descarregando) { break }; Wait-Ms 1500 } while ((Get-Date) -lt $lim -and -not $script:CancelarSolicitado)
+    if (-not $b -or -not $b.Descarregando) { Add-Achado INFO 'Bateria' 'Teste de bateria não iniciado: o carregador continuou conectado' ''; return }
+    $script:BatIni = $b; $script:BatAmostras = New-Object System.Collections.Generic.List[object]
+    $script:BatUlt = $null; $script:BatQueda = $false
+    Invoke-Fase -Nome 'Teste de bateria' -Segundos ($minutos * 60) `
+        -Iniciar { [DiagCpu]::Start(1) } -Parar { [DiagCpu]::Stop() } `
+        -Status {
+        $x = Get-BateriaWmi
+        if ($x) {
+            $script:BatAmostras.Add($x)
+            if ($script:BatUlt -and ($script:BatUlt.Pct - $x.Pct) -ge 8) { $script:BatQueda = $true }
+            $script:BatUlt = $x
+            '{0:N0}% · {1:N1} W · {2:N2} V' -f $x.Pct, ($x.Taxa / 1000), $x.Volt
+        } else { 'lendo bateria...' }
+    }
+    $fim = $script:BatUlt
+    if (-not $fim) { return }
+    $min = ((Get-Date) - $script:Fases[$script:Fases.Count - 1].Inicio).TotalMinutes
+    $taxas = @($script:BatAmostras | Where-Object { $_.Taxa -gt 0 } | ForEach-Object { $_.Taxa })
+    $w = $(if ($taxas.Count) { ($taxas | Measure-Object -Average).Average / 1000 } else { ($script:BatIni.Restante - $fim.Restante) / 1000 / [Math]::Max(0.1, $min / 60) })
+    $aut = $(if ($w -gt 0 -and $fim.Cheia -gt 0) { $fim.Cheia / 1000 / $w } else { $null })
+    $txt = 'Consumo médio {0:N1} W em uso leve; caiu {1:N0}% em {2:N0} min ({3:N0} → {4:N0}%); autonomia estimada com carga cheia: {5}' -f $w, ($script:BatIni.Pct - $fim.Pct), $min, $script:BatIni.Pct, $fim.Pct, $(if ($aut) { '{0:N1} h' -f $aut } else { '--' })
+    $script:Inv['Bateria (teste real)'] = $txt
+    $script:ResumoBateria = @{ Watts = $w; Autonomia = $aut }
+    if ($script:BatQueda) { Add-Achado CRITICO 'Bateria' "Queda brusca de carga durante o teste: $txt" 'Célula fraca ou bateria descalibrada: o notebook pode desligar de repente com carga "sobrando".' }
+    elseif ($aut -and $aut -lt 1) { Add-Achado ATENCAO 'Bateria' "Autonomia baixa: $txt" 'Bateria gasta (ou consumo alto em repouso). Troca recomendada se o cliente usa fora da tomada.' }
+    else { Add-Achado OK 'Bateria' $txt }
+    if ($script:Gui) { [Windows.Forms.MessageBox]::Show('Teste de bateria concluído. Pode reconectar o carregador.', 'DiagPC') | Out-Null } else { Write-Host '   Pode reconectar o carregador.' -ForegroundColor Green }
+}
+
+# ---- Modo vigia ----
+function Invoke-Vigia([int]$seg) {
+    $script:VigiaDesde = Get-Date
+    $script:VigiaUltCheck = Get-Date
+    $script:VigiaVistos = @{}
+    Invoke-Fase -Nome 'Modo vigia' -Segundos $seg -Intervalo 5 -Status {
+        if (((Get-Date) - $script:VigiaUltCheck).TotalSeconds -ge 60) {
+            $script:VigiaUltCheck = Get-Date
+            $novos = @()
+            $novos += Get-Eventos 'System' 'Microsoft-Windows-WHEA-Logger' $null $script:VigiaDesde
+            $novos += Get-Eventos 'System' 'Display' @(4101) $script:VigiaDesde
+            $novos += Get-Eventos 'System' 'disk' @(7, 51, 153) $script:VigiaDesde
+            $novos += Get-Eventos 'Application' 'Application Hang' @(1002) $script:VigiaDesde
+            foreach ($ev in $novos) {
+                $k = "$($ev.RecordId)-$($ev.ProviderName)"
+                if ($script:VigiaVistos.ContainsKey($k)) { continue }
+                $script:VigiaVistos[$k] = $true
+                $perto = $script:Amostras.ToArray() | Where-Object { [Math]::Abs(($_.Hora - $ev.TimeCreated).TotalSeconds) -le 10 } | Select-Object -Last 1
+                $leit = $(if ($perto) { ' (CPU {0}, GPU {1}, RAM {2})' -f (Fmt $perto.CpuTemp '°C'), (Fmt $perto.GpuTemp '°C'), (Fmt $perto.RamUso '%') } else { '' })
+                $tipo = switch ($ev.ProviderName) { 'Display' { 'driver de vídeo travou' } 'Application Hang' { "programa travou: $(try { $ev.Properties[0].Value } catch { '?' })" } 'Microsoft-Windows-WHEA-Logger' { 'erro de hardware (WHEA)' } default { 'erro de disco' } }
+                $niv = $(if ($ev.ProviderName -eq 'Application Hang') { 'ATENCAO' } else { 'CRITICO' })
+                Add-Achado $niv 'Vigia' ('{0:HH:mm:ss} - {1}{2}' -f $ev.TimeCreated, $tipo, $leit) ''
+                Add-Evento $ev 'Durante o modo vigia'
+            }
+        }
+        'monitorando · {0} ocorrência(s)' -f $script:VigiaVistos.Count
+    }
+    $st = Get-StatsFase 'Modo vigia'
+    Test-TempCpu $st.CpuTempMax 'durante o modo vigia'
+    Test-TempGpu $st 'durante o modo vigia'
+    if (-not $script:VigiaVistos.Count) { Add-Achado OK 'Vigia' ('Nenhum travamento ou erro durante {0} de monitoramento' -f (Format-Duracao ((Get-Date) - $script:VigiaDesde).TotalSeconds)) }
+}
+
+# ---- Antes e depois ----
+function Get-UuidPc { try { return "$((Get-CimInstance Win32_ComputerSystemProduct -ErrorAction Stop).UUID)" } catch { return $env:COMPUTERNAME } }
+function Get-ResumoAtual {
+    $a = $script:Amostras.ToArray()
+    $estresse = @($a | Where-Object { $_.Fase -match 'Estresse|combinado|vigia|VRAM|Placa' })
+    $rep = @($a | Where-Object { $_.Fase -eq 'Repouso' })
+    $r = [ordered]@{
+        Versao = $VersaoDiag; Data = $script:InicioGeral.ToString('yyyy-MM-ddTHH:mm:ss'); Uuid = (Get-UuidPc); Pc = $env:COMPUTERNAME; Modo = $script:Modo
+        CpuRepouso = ($rep | Where-Object { $null -ne $_.CpuTemp } | Measure-Object CpuTemp -Average).Average
+        CpuCarga = ($estresse | Where-Object { $null -ne $_.CpuTemp } | Measure-Object CpuTemp -Maximum).Maximum
+        GpuCarga = ($estresse | Where-Object { $null -ne $_.GpuTemp } | Measure-Object GpuTemp -Maximum).Maximum
+        ClockCarga = ($estresse | Where-Object { $_.CpuLoad -ge 85 -and $null -ne $_.CpuClock } | Measure-Object CpuClock -Average).Average
+        DiscoGrav = $(if ([DiagDisk]::WrittenMB -gt 0) { [DiagDisk]::WriteMBps } else { $null })
+        DiscoLeit = $(if ([DiagDisk]::WrittenMB -gt 0) { [DiagDisk]::ReadMBps } else { $null })
+        Disco4kL = $(if ($script:Resumo4k) { $script:Resumo4k.R } else { $null })
+        Disco4kE = $(if ($script:Resumo4k) { $script:Resumo4k.W } else { $null })
+        SaudeDisco = ($script:Discos | Where-Object { $null -ne $_.SaudePct } | Measure-Object SaudePct -Minimum).Minimum
+        Criticos = @($script:Achados | Where-Object Nivel -eq 'CRITICO').Count
+        Atencoes = @($script:Achados | Where-Object Nivel -eq 'ATENCAO').Count
+        Vram = $(if ($script:VramResultado) { "$($script:VramResultado.Resultado)" } else { $null })
+        BateriaW = $(if ($script:ResumoBateria) { $script:ResumoBateria.Watts } else { $null })
+    }
+    return $r
+}
+function Save-Resumo {
+    try { (Get-ResumoAtual | ConvertTo-Json) | Set-Content (Join-Path $script:PastaRel 'resumo.json') -Encoding UTF8 } catch {}
+}
+function Get-ResumoAnterior {
+    $uuid = Get-UuidPc
+    $cands = Get-ChildItem $RelRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.FullName -ne $script:PastaRel } | Sort-Object LastWriteTime -Descending
+    foreach ($d in $cands) {
+        $f = Join-Path $d.FullName 'resumo.json'
+        if (-not (Test-Path $f)) { continue }
+        try { $j = Get-Content $f -Raw | ConvertFrom-Json; if ($j.Uuid -eq $uuid) { return $j } } catch {}
+    }
+    return $null
+}
+function Get-HtmlAntesDepois {
+    if (-not (Test-Extra 'AntesDepois')) { return '' }
+    $ant = Get-ResumoAnterior
+    if (-not $ant) { return "<h2 id='antes-depois'>Antes e depois</h2><div class='det'>Primeiro teste deste computador: a próxima execução vai comparar com esta.</div>" }
+    $at = Get-ResumoAtual
+    $metr = @(
+        @('Processador em repouso', 'CpuRepouso', '°C', -1), @('Processador sob carga (máx.)', 'CpuCarga', '°C', -1), @('Clock sob carga', 'ClockCarga', ' MHz', 1),
+        @('Placa de vídeo sob carga (máx.)', 'GpuCarga', '°C', -1), @('SSD gravação', 'DiscoGrav', ' MB/s', 1), @('SSD leitura', 'DiscoLeit', ' MB/s', 1),
+        @('SSD 4K leitura', 'Disco4kL', ' MB/s', 1), @('SSD 4K escrita', 'Disco4kE', ' MB/s', 1), @('Saúde do disco', 'SaudeDisco', '%', 1),
+        @('Consumo na bateria', 'BateriaW', ' W', -1), @('Problemas críticos', 'Criticos', '', -1), @('Pontos de atenção', 'Atencoes', '', -1)
+    )
+    $dAnt = ConvertTo-Data $ant.Data
+    $h = "<h2 id='antes-depois'>Antes e depois</h2><table><tr><th>Medida</th><th>Antes ({0:dd/MM HH:mm})</th><th>Agora</th><th>Diferença</th></tr>" -f $dAnt
+    $linhas = 0
+    foreach ($m in $metr) {
+        $va = $ant.($m[1]); $vn = $at[$m[1]]
+        if ($null -eq $va -or $null -eq $vn) { continue }
+        $diff = [double]$vn - [double]$va
+        $melhor = ($diff * $m[3]) -gt 0
+        $cor = $(if ([Math]::Abs($diff) -lt 0.5) { '#666' } elseif ($melhor) { '#2e7d32' } else { '#c62828' })
+        $seta = $(if ([Math]::Abs($diff) -lt 0.5) { '=' } elseif ($diff -gt 0) { '▲' } else { '▼' })
+        $h += ("<tr><td>{0}</td><td>{1:N0}{4}</td><td>{2:N0}{4}</td><td style='color:{5};font-weight:600'>{6} {3:+#,##0;-#,##0;0}{4}</td></tr>" -f $m[0], [double]$va, [double]$vn, $diff, $m[2], $cor, $seta)
+        $linhas++
+    }
+    if ($ant.Vram -and $at.Vram) { $h += "<tr><td>Memória de vídeo</td><td>$($ant.Vram)</td><td>$($at.Vram)</td><td></td></tr>"; $linhas++ }
+    if (-not $linhas) { return "<h2 id='antes-depois'>Antes e depois</h2><div class='det'>O teste anterior ({0:dd/MM HH:mm}, modo {1}) não tem medidas em comum com este.</div>" -f $dAnt, $ant.Modo }
+    return $h + '</table>'
+}
+
+# ---- Laudo em PDF ----
+function ConvertTo-DataUri([string]$arq) {
+    if (-not $arq -or -not (Test-Path $arq)) { return $null }
+    $ext = [IO.Path]::GetExtension($arq).TrimStart('.').ToLower(); if ($ext -eq 'jpg') { $ext = 'jpeg' }; if ($ext -eq 'svg') { $ext = 'svg+xml' }
+    return "data:image/$ext;base64," + [Convert]::ToBase64String([IO.File]::ReadAllBytes($arq))
+}
+function New-Laudo([hashtable]$dados) {
+    $cfg = Get-Config
+    $logo = ConvertTo-DataUri $cfg.Logo
+    $ordem = @{ CRITICO = 0; ATENCAO = 1; OK = 2; INFO = 3 }
+    $rot = @{ CRITICO = 'Problema'; ATENCAO = 'Atenção'; OK = 'OK'; INFO = 'Info' }
+    $cores = @{ CRITICO = '#c62828'; ATENCAO = '#b26a00'; OK = '#2e7d32'; INFO = '#4b6b9b' }
+    $nC = @($script:Achados | Where-Object Nivel -eq 'CRITICO').Count; $nA = @($script:Achados | Where-Object Nivel -eq 'ATENCAO').Count
+    $ger = $(if ($nC) { 'Foram encontrados problemas que exigem reparo.' } elseif ($nA) { 'Equipamento funcional, com pontos de atenção.' } else { 'Nenhum problema de hardware encontrado nos testes.' })
+    $corGer = $(if ($nC) { '#c62828' } elseif ($nA) { '#b26a00' } else { '#2e7d32' })
+    $sb = New-Object Text.StringBuilder
+    [void]$sb.Append(@"
+<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>Laudo técnico</title>
+<style>
+@page{size:A4;margin:14mm 14mm 16mm}
+body{font-family:"Segoe UI",Arial,sans-serif;color:#1d2330;font-size:11pt;margin:0}
+.top{display:flex;justify-content:space-between;align-items:center;border-bottom:3px solid #2f5fd0;padding-bottom:10px}
+.top img{max-height:60px;max-width:200px}
+.emp{text-align:right;font-size:10pt;color:#444;line-height:1.4}
+h1{font-size:18pt;margin:16px 0 4px}h2{font-size:12.5pt;margin:18px 0 6px;color:#2f5fd0}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:4px 24px;font-size:10.5pt}
+.grid b{color:#555;font-weight:600}
+.ger{padding:10px 14px;border-radius:8px;color:#fff;font-weight:600;margin-top:10px}
+table{width:100%;border-collapse:collapse;font-size:10pt}td,th{border-bottom:1px solid #e3e6ea;padding:5px 6px;text-align:left;vertical-align:top}
+th{background:#f1f3f7}
+.tag{font-weight:700;font-size:9pt}
+.pf{display:inline-block;padding:2px 10px;border-radius:5px;color:#fff;font-weight:700}
+.ass{margin-top:46px;display:flex;justify-content:space-between;gap:40px}.ass div{flex:1;border-top:1px solid #333;padding-top:4px;text-align:center;font-size:10pt}
+.rod{margin-top:20px;font-size:8.5pt;color:#888;text-align:center}
+</style></head><body>
+<div class="top"><div>$(if ($logo) { "<img src='$logo' alt='logo'>" } else { "<div style='font-size:16pt;font-weight:700'>$(HtmlEnc $cfg.EmpresaNome)</div>" })</div>
+<div class="emp"><b>$(HtmlEnc $cfg.EmpresaNome)</b><br>$(HtmlEnc $cfg.EmpresaTelefone)<br>$(HtmlEnc $cfg.EmpresaEndereco)</div></div>
+<h1>Laudo técnico de diagnóstico</h1>
+<div class="grid">
+<div><b>Cliente:</b> $(HtmlEnc $dados.Cliente)</div><div><b>Telefone:</b> $(HtmlEnc $dados.Telefone)</div>
+<div><b>Nº da OS:</b> $(HtmlEnc $dados.OS)</div><div><b>Data:</b> $(Get-Date -Format 'dd/MM/yyyy HH:mm')</div>
+<div><b>Equipamento:</b> $(HtmlEnc $dados.Equipamento)</div><div><b>Técnico:</b> $(HtmlEnc $cfg.Tecnico)</div>
+<div><b>Processador:</b> $(HtmlEnc ([string]$script:Inv['Processador']))</div><div><b>Memória:</b> $(HtmlEnc ([string]$script:Inv['Memória RAM']))</div>
+<div><b>Vídeo:</b> $(HtmlEnc ([string]$script:Inv['Placa(s) de vídeo']))</div><div><b>Sistema:</b> $(HtmlEnc ([string]$script:Inv['Windows']))</div>
+</div>
+<div class="ger" style="background:$corGer">Resultado geral: $(HtmlEnc $ger)</div>
+"@)
+    if ($script:PassFail.Count) {
+        [void]$sb.Append('<h2>Testes com resultado PASS/FAIL</h2><table><tr><th>Teste</th><th>Resultado</th><th>Detalhe</th></tr>')
+        foreach ($k in $script:PassFail.Keys) {
+            $r = $script:PassFail[$k]; $c = @{ PASS = '#2e7d32'; FAIL = '#c62828' }["$($r.Resultado)"]; if (-not $c) { $c = '#b26a00' }
+            [void]$sb.Append(("<tr><td>{0}</td><td><span class='pf' style='background:{1}'>{2}</span></td><td>{3}</td></tr>" -f (HtmlEnc $k), $c, $r.Resultado, (HtmlEnc $r.Detalhe)))
+        }
+        [void]$sb.Append('</table>')
+    }
+    [void]$sb.Append('<h2>Resultados dos testes</h2><table><tr><th style="width:80px">Situação</th><th style="width:130px">Área</th><th>Resultado</th></tr>')
+    foreach ($x in ($script:Achados | Where-Object { $_.Nivel -ne 'INFO' -and $_.Categoria -ne 'Execução' } | Sort-Object { $ordem[$_.Nivel] })) {
+        [void]$sb.Append(("<tr><td class='tag' style='color:{0}'>{1}</td><td>{2}</td><td>{3}</td></tr>" -f $cores[$x.Nivel], $rot[$x.Nivel], (HtmlEnc $x.Categoria), (HtmlEnc $x.Titulo)))
+    }
+    [void]$sb.Append('</table>')
+    $disc = @($script:Discos | Where-Object { $null -ne $_.SaudePct })
+    if ($disc.Count) {
+        [void]$sb.Append('<h2>Armazenamento</h2><table><tr><th>Disco</th><th>Saúde</th><th>Tipo</th><th>Tamanho</th></tr>')
+        foreach ($d in $disc) { [void]$sb.Append(("<tr><td>{0}</td><td>{1}% ({2})</td><td>{3}</td><td>{4}</td></tr>" -f (HtmlEnc $d.Disco), $d.SaudePct, $d.SaudeRotulo, $d.Tipo, $d.Tamanho)) }
+        [void]$sb.Append('</table>')
+    }
+    [void]$sb.Append('<h2>Diagnóstico e recomendações</h2><ul>')
+    foreach ($c in $script:Conclusoes) { [void]$sb.Append("<li>$(HtmlEnc $c)</li>") }
+    [void]$sb.Append('</ul>')
+    if ($dados.Obs) { [void]$sb.Append("<h2>Observações do técnico</h2><div style='white-space:pre-line'>$(HtmlEnc $dados.Obs)</div>") }
+    [void]$sb.Append("<div class='ass'><div>$(HtmlEnc $cfg.Tecnico)<br>Técnico responsável</div><div>$(HtmlEnc $dados.Cliente)<br>Cliente</div></div>")
+    [void]$sb.Append("<div class='rod'>Gerado pelo DiagPC $VersaoDiag em $(Get-Date -Format 'dd/MM/yyyy HH:mm') · testes de hardware automatizados (temperaturas, memória, disco, vídeo e registros do Windows).</div></body></html>")
+    $html = Join-Path $script:PastaRel 'laudo.html'
+    Set-Content -Path $html -Value $sb.ToString() -Encoding UTF8
+    $pdf = Join-Path $script:PastaRel ('Laudo_{0}_{1:yyyy-MM-dd}.pdf' -f (($dados.Cliente -replace '[^\w\- ]', '').Trim() -replace '\s+', '_'), (Get-Date))
+    $nav = Find-Navegador
+    if ($nav) {
+        $perfil = Join-Path $env:TEMP 'diagpc_pdf'
+        $url = 'file:///' + ($html -replace '\\', '/')
+        $a = @('--headless=new', '--disable-gpu', '--no-pdf-header-footer', '--print-to-pdf-no-header', "--user-data-dir=`"$perfil`"", "--print-to-pdf=`"$pdf`"", "`"$url`"")
+        try { $p = Start-Process -FilePath $nav -ArgumentList $a -PassThru -WindowStyle Hidden; [void]$p.WaitForExit(40000) } catch {}
+    }
+    if (Test-Path $pdf) { return $pdf }
+    return $html
+}
+
+$CodigoGui = @'
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.Windows.Forms;
+
+// Controles visuais do DiagPC 2.0 (tema escuro, layout "Opção 4")
+public static class DT {
+    public static Color Fundo = Color.FromArgb(15, 17, 22);
+    public static Color Lateral = Color.FromArgb(22, 25, 32);
+    public static Color Cartao = Color.FromArgb(24, 28, 36);
+    public static Color Trilho = Color.FromArgb(39, 44, 55);
+    public static Color Texto = Color.FromArgb(228, 232, 239);
+    public static Color Suave = Color.FromArgb(139, 147, 163);
+    public static Color Apagado = Color.FromArgb(95, 104, 121);
+    public static Color Destaque = Color.FromArgb(79, 124, 255);
+    public static Color Vermelho = Color.FromArgb(255, 107, 107);
+    public static Color Amarelo = Color.FromArgb(245, 177, 76);
+    public static Color Verde = Color.FromArgb(62, 207, 142);
+    public static Color Lima = Color.FromArgb(163, 230, 53);
+    public static string FonteUI = "Segoe UI";
+    public static string FonteMono = "Consolas";
+
+    public static GraphicsPath Arredondado(RectangleF r, float raio) {
+        GraphicsPath p = new GraphicsPath();
+        float d = Math.Min(raio * 2, Math.Min(r.Width, r.Height));
+        if (d <= 1) { p.AddRectangle(r); return p; }
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+    public static void Qualidade(Graphics g) {
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+    }
+    public static Color CorTemp(double v, double aten, double crit) {
+        if (double.IsNaN(v)) return Apagado;
+        if (v >= crit) return Vermelho;
+        if (v >= aten) return Amarelo;
+        return Verde;
+    }
+    public static Color Fundir(Color a, Color b, float t) {
+        return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+    }
+}
+
+public class DControl : Control {
+    public DControl() {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
+        BackColor = DT.Fundo; ForeColor = DT.Texto;
+    }
+}
+
+// Painel com cantos arredondados e título opcional
+public class Cartao : Panel {
+    public int Raio = 13;
+    public Color Preenchimento = DT.Cartao;
+    public string Titulo = "";
+    public Cartao() {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        BackColor = DT.Fundo;
+        Padding = new Padding(14, 12, 14, 12);
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        DT.Qualidade(e.Graphics);
+        using (GraphicsPath p = DT.Arredondado(new RectangleF(0, 0, Width - 1, Height - 1), Raio))
+        using (SolidBrush b = new SolidBrush(Preenchimento)) e.Graphics.FillPath(b, p);
+        if (!string.IsNullOrEmpty(Titulo)) {
+            using (Font f = new Font(DT.FonteUI, 9.5f, FontStyle.Bold))
+            using (SolidBrush b = new SolidBrush(DT.Suave)) e.Graphics.DrawString(Titulo, f, b, 14, 11);
+        }
+    }
+}
+
+// Medidor redondo (CPU, GPU, memória, fonte)
+public class Medidor : DControl {
+    public string Titulo = "";
+    public string Centro = "--";
+    public string Linha1 = "";
+    public string Linha2 = "";
+    public double Fracao = 0;
+    public Color CorArco = DT.Destaque;
+    public Color CorCentro = DT.Texto;
+    public Color Preenchimento = DT.Cartao;
+    public void Definir(string centro, double fracao, Color arco, Color corCentro, string l1, string l2) {
+        Centro = centro; Fracao = Math.Max(0, Math.Min(1, fracao)); CorArco = arco; CorCentro = corCentro; Linha1 = l1; Linha2 = l2; Invalidate();
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics; DT.Qualidade(g);
+        using (GraphicsPath p = DT.Arredondado(new RectangleF(0, 0, Width - 1, Height - 1), 13))
+        using (SolidBrush b = new SolidBrush(Preenchimento)) g.FillPath(b, p);
+        float d = Math.Min(Height - 22, 76); if (d < 30) d = 30;
+        RectangleF anel = new RectangleF(12, (Height - d) / 2f, d, d);
+        float esp = d * 0.13f;
+        RectangleF a2 = RectangleF.Inflate(anel, -esp / 2, -esp / 2);
+        using (Pen trilho = new Pen(DT.Trilho, esp)) g.DrawEllipse(trilho, a2);
+        if (Fracao > 0.005) using (Pen arco = new Pen(CorArco, esp)) { arco.StartCap = LineCap.Round; arco.EndCap = LineCap.Round; g.DrawArc(arco, a2, -90, (float)(360 * Fracao)); }
+        float tam = Centro.Length > 4 ? d * 0.19f : d * 0.25f;
+        using (Font f = new Font(DT.FonteUI, Math.Max(7f, tam), FontStyle.Bold, GraphicsUnit.Pixel))
+        using (SolidBrush b = new SolidBrush(CorCentro))
+        using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            g.DrawString(Centro, f, b, anel, sf);
+        float x = anel.Right + 12;
+        RectangleF areaTxt = new RectangleF(x, 0, Math.Max(10, Width - x - 8), Height);
+        using (Font ft = new Font(DT.FonteUI, 10f, FontStyle.Bold))
+        using (Font fm = new Font(DT.FonteMono, 9f))
+        using (SolidBrush bt = new SolidBrush(DT.Texto))
+        using (SolidBrush bs = new SolidBrush(DT.Suave))
+        using (StringFormat sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap }) {
+            float y = Height / 2f - 26;
+            g.DrawString(Titulo, ft, bt, new RectangleF(x, y, areaTxt.Width, 20), sf);
+            g.DrawString(Linha1, fm, bs, new RectangleF(x, y + 21, areaTxt.Width, 17), sf);
+            g.DrawString(Linha2, fm, bs, new RectangleF(x, y + 37, areaTxt.Width, 17), sf);
+        }
+    }
+}
+
+// Gráfico de linhas (temperaturas)
+public class Grafico : DControl {
+    public string Titulo = "Temperaturas";
+    public string[] Nomes = new string[] { "CPU", "GPU", "SSD" };
+    public Color[] Cores = new Color[] { DT.Vermelho, DT.Destaque, DT.Lima };
+    public double Min = 20, Max = 105;
+    public int Capacidade = 300;
+    List<double>[] _s = new List<double>[] { new List<double>(), new List<double>(), new List<double>() };
+    public void Limpar() { foreach (List<double> l in _s) l.Clear(); Invalidate(); }
+    public void Adicionar(double a, double b, double c) {
+        double[] v = new double[] { a, b, c };
+        for (int i = 0; i < 3; i++) { _s[i].Add(v[i]); if (_s[i].Count > Capacidade) _s[i].RemoveAt(0); }
+        Invalidate();
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics; DT.Qualidade(g);
+        using (GraphicsPath p = DT.Arredondado(new RectangleF(0, 0, Width - 1, Height - 1), 13))
+        using (SolidBrush b = new SolidBrush(DT.Cartao)) g.FillPath(b, p);
+        using (Font ft = new Font(DT.FonteUI, 9.5f, FontStyle.Bold))
+        using (SolidBrush bs = new SolidBrush(DT.Suave)) g.DrawString(Titulo, ft, bs, 14, 10);
+        float lx = Width - 14;
+        using (Font fl = new Font(DT.FonteUI, 9f)) {
+            for (int i = Nomes.Length - 1; i >= 0; i--) {
+                double ult = _s[i].Count > 0 ? _s[i][_s[i].Count - 1] : double.NaN;
+                string t = Nomes[i] + (double.IsNaN(ult) ? "" : " " + Math.Round(ult) + "°");
+                SizeF sz = g.MeasureString(t, fl);
+                lx -= sz.Width;
+                using (SolidBrush b = new SolidBrush(Cores[i])) { g.DrawString(t, fl, b, lx, 11); g.FillRectangle(b, lx - 12, 16, 8, 8); }
+                lx -= 22;
+            }
+        }
+        RectangleF area = new RectangleF(44, 38, Width - 58, Height - 50);
+        if (area.Width < 20 || area.Height < 20) return;
+        using (Pen grade = new Pen(DT.Trilho, 1))
+        using (Font fm = new Font(DT.FonteMono, 8f))
+        using (SolidBrush bm = new SolidBrush(DT.Apagado)) {
+            for (int t = 40; t <= 100; t += 20) {
+                float y = (float)(area.Bottom - (t - Min) / (Max - Min) * area.Height);
+                g.DrawLine(grade, area.Left, y, area.Right, y);
+                g.DrawString(t + "°", fm, bm, 8, y - 7);
+            }
+        }
+        for (int i = 0; i < 3; i++) {
+            List<double> s = _s[i];
+            if (s.Count < 2) continue;
+            List<PointF> pts = new List<PointF>();
+            for (int k = 0; k < s.Count; k++) {
+                if (double.IsNaN(s[k])) continue;
+                float x = area.Left + area.Width * k / (float)Math.Max(1, Capacidade - 1);
+                double v = Math.Max(Min, Math.Min(Max, s[k]));
+                float y = (float)(area.Bottom - (v - Min) / (Max - Min) * area.Height);
+                pts.Add(new PointF(x, y));
+            }
+            if (pts.Count > 1) using (Pen pn = new Pen(Cores[i], 2f)) { pn.LineJoin = LineJoin.Round; g.DrawLines(pn, pts.ToArray()); }
+        }
+    }
+}
+
+// Barra de etapas (estado: 0 pendente, 1 ok, 2 atenção, 3 crítico, 4 em andamento)
+public class Etapas : DControl {
+    public string[] Nomes = new string[0];
+    public int[] Estados = new int[0];
+    public void Definir(string[] nomes) { Nomes = nomes; Estados = new int[nomes.Length]; Invalidate(); }
+    public void Estado(int i, int e) { if (i >= 0 && i < Estados.Length) { Estados[i] = e; Invalidate(); } }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics; DT.Qualidade(g);
+        int n = Nomes.Length; if (n == 0) return;
+        float gap = 5, w = (Width - gap * (n - 1)) / n;
+        using (Font f = new Font(DT.FonteUI, 8.5f))
+        using (Font fb = new Font(DT.FonteUI, 8.5f, FontStyle.Bold)) {
+            for (int i = 0; i < n; i++) {
+                float x = i * (w + gap);
+                Color c = DT.Trilho, ct = DT.Apagado; Font fo = f;
+                switch (Estados[i]) {
+                    case 1: c = DT.Verde; ct = DT.Suave; break;
+                    case 2: c = DT.Amarelo; ct = DT.Suave; break;
+                    case 3: c = DT.Vermelho; ct = DT.Suave; break;
+                    case 4: c = DT.Destaque; ct = Color.White; fo = fb; break;
+                }
+                using (GraphicsPath p = DT.Arredondado(new RectangleF(x, 2, w, 5), 2.5f))
+                using (SolidBrush b = new SolidBrush(c)) g.FillPath(b, p);
+                using (SolidBrush b = new SolidBrush(ct))
+                using (StringFormat sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                    g.DrawString(Nomes[i], fo, b, new RectangleF(x, 11, w, 18), sf);
+            }
+        }
+    }
+}
+
+// Tabela de sensores (nome, atual, máx)
+public class TabelaSensores : DControl {
+    public string Titulo = "Sensores";
+    List<string[]> _l = new List<string[]>();
+    List<Color> _c = new List<Color>();
+    public double Progresso = -1;
+    public string TextoProgresso = "";
+    public void Limpar() { _l.Clear(); _c.Clear(); }
+    public void Linha(string nome, string atual, string max, Color cor) { _l.Add(new string[] { nome, atual, max }); _c.Add(cor); }
+    public void Atualizar() { Invalidate(); }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics; DT.Qualidade(g);
+        using (GraphicsPath p = DT.Arredondado(new RectangleF(0, 0, Width - 1, Height - 1), 13))
+        using (SolidBrush b = new SolidBrush(DT.Cartao)) g.FillPath(b, p);
+        using (Font ft = new Font(DT.FonteUI, 9.5f, FontStyle.Bold))
+        using (SolidBrush bs = new SolidBrush(DT.Suave)) g.DrawString(Titulo, ft, bs, 14, 10);
+        float c1 = 14, c2 = Width * 0.52f, c3 = Width * 0.80f, y = 36, lh = 21;
+        float baseProg = Progresso >= 0 ? 46 : 0;
+        using (Font fm = new Font(DT.FonteMono, 9f))
+        using (Font fmb = new Font(DT.FonteMono, 9f, FontStyle.Bold))
+        using (SolidBrush ba = new SolidBrush(DT.Apagado))
+        using (SolidBrush bt = new SolidBrush(DT.Texto))
+        using (StringFormat sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap }) {
+            g.DrawString("sensor", fm, ba, c1, y); g.DrawString("atual", fm, ba, c2, y); g.DrawString("máx", fm, ba, c3, y);
+            y += lh + 2;
+            for (int i = 0; i < _l.Count; i++) {
+                if (y + lh > Height - 8 - baseProg) break;
+                g.DrawString(_l[i][0], fm, bt, new RectangleF(c1, y, c2 - c1 - 4, lh), sf);
+                using (SolidBrush bc = new SolidBrush(_c[i])) g.DrawString(_l[i][1], _c[i] == DT.Texto ? fm : fmb, bc, new RectangleF(c2, y, c3 - c2 - 4, lh), sf);
+                g.DrawString(_l[i][2], fm, bt, new RectangleF(c3, y, Width - c3 - 8, lh), sf);
+                y += lh;
+            }
+            if (_l.Count == 0) g.DrawString("Os sensores aparecem quando o teste começa.", fm, ba, new RectangleF(c1, y, Width - 28, 40));
+        }
+        if (Progresso >= 0) {
+            float py = Height - 34;
+            using (Font f = new Font(DT.FonteUI, 8.5f))
+            using (SolidBrush bs = new SolidBrush(DT.Suave)) {
+                g.DrawString("Progresso geral", f, bs, 14, py - 4);
+                SizeF sz = g.MeasureString(TextoProgresso, f);
+                g.DrawString(TextoProgresso, f, bs, Width - 14 - sz.Width, py - 4);
+            }
+            RectangleF tr = new RectangleF(14, py + 14, Width - 28, 7);
+            using (GraphicsPath p = DT.Arredondado(tr, 3.5f)) using (SolidBrush b = new SolidBrush(DT.Trilho)) g.FillPath(b, p);
+            if (Progresso > 0) {
+                RectangleF fr = new RectangleF(tr.X, tr.Y, (float)(tr.Width * Math.Min(1, Progresso)), tr.Height);
+                using (GraphicsPath p = DT.Arredondado(fr, 3.5f)) using (SolidBrush b = new SolidBrush(DT.Destaque)) g.FillPath(b, p);
+            }
+        }
+    }
+}
+
+// Botão plano com estados (Primario, Perigo, Normal) e desabilitado legível
+public class Botao : DControl {
+    public string Estilo = "Normal";
+    bool _sobre;
+    public Botao() { Cursor = Cursors.Hand; Font = new Font(DT.FonteUI, 10f, FontStyle.Bold); Height = 38; }
+    protected override void OnMouseEnter(EventArgs e) { _sobre = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { _sobre = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics; DT.Qualidade(g);
+        Color fundo, texto, borda = Color.Empty;
+        if (Estilo == "Primario") { fundo = DT.Destaque; texto = Color.White; }
+        else if (Estilo == "Perigo") { fundo = Color.FromArgb(58, 26, 30); texto = Color.FromArgb(255, 138, 138); }
+        else { fundo = Color.FromArgb(26, 30, 38); texto = DT.Texto; borda = Color.FromArgb(49, 56, 70); }
+        if (!Enabled) { fundo = Color.FromArgb(30, 33, 40); texto = DT.Apagado; borda = Color.FromArgb(40, 45, 55); }
+        else if (_sobre) fundo = DT.Fundir(fundo, Color.White, 0.08f);
+        using (GraphicsPath p = DT.Arredondado(new RectangleF(0.5f, 0.5f, Width - 2, Height - 2), 9)) {
+            using (SolidBrush b = new SolidBrush(fundo)) g.FillPath(b, p);
+            if (borda != Color.Empty) using (Pen pn = new Pen(borda)) g.DrawPath(pn, p);
+        }
+        using (SolidBrush b = new SolidBrush(texto))
+        using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            g.DrawString(Text, Font, b, new RectangleF(0, 0, Width, Height), sf);
+    }
+}
+
+// Item de menu lateral
+public class ItemMenu : DControl {
+    public string Icone = "";
+    public bool Selecionado;
+    bool _sobre;
+    public ItemMenu() { Cursor = Cursors.Hand; Height = 38; BackColor = DT.Lateral; Font = new Font(DT.FonteUI, 10f); }
+    protected override void OnMouseEnter(EventArgs e) { _sobre = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { _sobre = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics; DT.Qualidade(g);
+        if (Selecionado || _sobre) {
+            using (GraphicsPath p = DT.Arredondado(new RectangleF(0, 0, Width - 1, Height - 1), 8))
+            using (SolidBrush b = new SolidBrush(Selecionado ? Color.FromArgb(35, 40, 52) : Color.FromArgb(28, 32, 41))) g.FillPath(b, p);
+        }
+        Color c = Selecionado ? Color.White : Color.FromArgb(163, 171, 186);
+        using (Font fi = new Font("Segoe MDL2 Assets", 11f))
+        using (SolidBrush b = new SolidBrush(Selecionado ? DT.Destaque : c)) g.DrawString(Icone, fi, b, 10, (Height - 16) / 2f);
+        using (Font ft = new Font(DT.FonteUI, 10f, Selecionado ? FontStyle.Bold : FontStyle.Regular))
+        using (SolidBrush b = new SolidBrush(c))
+        using (StringFormat sf = new StringFormat { LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter })
+            g.DrawString(Text, ft, b, new RectangleF(36, 0, Width - 40, Height), sf);
+    }
+}
+
+// Etiqueta de status (EM ANDAMENTO, CONCLUÍDO...)
+public class Selo : DControl {
+    public Color CorFundo = Color.FromArgb(42, 29, 14);
+    public Color CorTexto = Color.FromArgb(251, 146, 60);
+    public Selo() { Font = new Font(DT.FonteUI, 8.5f, FontStyle.Bold); Height = 22; }
+    public void Definir(string t, Color fundo, Color texto) {
+        Text = t; CorFundo = fundo; CorTexto = texto;
+        using (Graphics g = CreateGraphics()) Width = (int)g.MeasureString(t, Font).Width + 18;
+        Invalidate();
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics; DT.Qualidade(g);
+        if (string.IsNullOrEmpty(Text)) return;
+        using (GraphicsPath p = DT.Arredondado(new RectangleF(0, 0, Width - 1, Height - 1), 5))
+        using (SolidBrush b = new SolidBrush(CorFundo)) g.FillPath(b, p);
+        using (SolidBrush b = new SolidBrush(CorTexto))
+        using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            g.DrawString(Text, Font, b, new RectangleF(0, 0, Width, Height), sf);
+    }
+}
+
+// Cartão de opção selecionável (modos de teste)
+public class Opcao : DControl {
+    public string Descricao = "";
+    public bool Selecionado;
+    public string Grupo = "";
+    bool _sobre;
+    public event EventHandler Escolhido;
+    public Opcao() { Cursor = Cursors.Hand; Height = 46; BackColor = DT.Cartao; }
+    protected override void OnMouseEnter(EventArgs e) { _sobre = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { _sobre = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+    protected override void OnClick(EventArgs e) {
+        if (!Enabled) return;
+        if (Parent != null) foreach (Control c in Parent.Controls) { Opcao o = c as Opcao; if (o != null && o != this && o.Grupo == Grupo && o.Selecionado) { o.Selecionado = false; o.Invalidate(); } }
+        Selecionado = true; Invalidate();
+        if (Escolhido != null) Escolhido(this, EventArgs.Empty);
+        base.OnClick(e);
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics; DT.Qualidade(g);
+        Color fundo = Selecionado ? Color.FromArgb(30, 38, 62) : (_sobre ? Color.FromArgb(31, 35, 45) : Color.FromArgb(28, 32, 41));
+        using (GraphicsPath p = DT.Arredondado(new RectangleF(0.5f, 0.5f, Width - 2, Height - 2), 9)) {
+            using (SolidBrush b = new SolidBrush(fundo)) g.FillPath(b, p);
+            using (Pen pn = new Pen(Selecionado ? DT.Destaque : Color.FromArgb(44, 50, 62), Selecionado ? 1.6f : 1f)) g.DrawPath(pn, p);
+        }
+        float cx = 14, cy = Height / 2f;
+        using (Pen pn = new Pen(Selecionado ? DT.Destaque : DT.Apagado, 1.6f)) g.DrawEllipse(pn, cx, cy - 7, 14, 14);
+        if (Selecionado) using (SolidBrush b = new SolidBrush(DT.Destaque)) g.FillEllipse(b, cx + 3.5f, cy - 3.5f, 7, 7);
+        Color ct = Enabled ? DT.Texto : DT.Apagado;
+        bool temDesc = !string.IsNullOrEmpty(Descricao) && Height >= 40;
+        using (Font ft = new Font(DT.FonteUI, 10f, FontStyle.Bold))
+        using (Font fd = new Font(DT.FonteUI, 8.75f))
+        using (SolidBrush bt = new SolidBrush(ct))
+        using (SolidBrush bd = new SolidBrush(DT.Suave))
+        using (StringFormat sf = new StringFormat { FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter }) {
+            if (temDesc) {
+                g.DrawString(Text, ft, bt, new RectangleF(38, cy - 19, Width - 46, 20), sf);
+                g.DrawString(Descricao, fd, bd, new RectangleF(38, cy + 1, Width - 46, 18), sf);
+            } else {
+                sf.LineAlignment = StringAlignment.Center;
+                g.DrawString(Text, ft, bt, new RectangleF(38, 0, Width - 46, Height), sf);
+            }
+        }
+    }
+}
+
+// Caixa de seleção escura
+public class Marca : DControl {
+    bool _v;
+    public string Descricao = "";
+    public event EventHandler Mudou;
+    public bool Marcado { get { return _v; } set { if (_v != value) { _v = value; Invalidate(); if (Mudou != null) Mudou(this, EventArgs.Empty); } } }
+    public Marca() { Cursor = Cursors.Hand; Height = 26; BackColor = DT.Cartao; }
+    protected override void OnEnabledChanged(EventArgs e) { Invalidate(); base.OnEnabledChanged(e); }
+    protected override void OnClick(EventArgs e) { if (Enabled) Marcado = !Marcado; base.OnClick(e); }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics; DT.Qualidade(g);
+        RectangleF cx = new RectangleF(2, (Height - 16) / 2f, 16, 16);
+        using (GraphicsPath p = DT.Arredondado(cx, 4)) {
+            if (_v) using (SolidBrush b = new SolidBrush(Enabled ? DT.Destaque : DT.Apagado)) g.FillPath(b, p);
+            else using (Pen pn = new Pen(Enabled ? DT.Suave : DT.Trilho, 1.4f)) g.DrawPath(pn, p);
+        }
+        if (_v) using (Pen pn = new Pen(Color.White, 2f)) { pn.StartCap = LineCap.Round; pn.EndCap = LineCap.Round; g.DrawLines(pn, new PointF[] { new PointF(cx.X + 4, cx.Y + 8.5f), new PointF(cx.X + 7, cx.Y + 11.5f), new PointF(cx.X + 12.5f, cx.Y + 5) }); }
+        using (Font ft = new Font(DT.FonteUI, 9.75f))
+        using (Font fd = new Font(DT.FonteUI, 8.5f))
+        using (SolidBrush bt = new SolidBrush(Enabled ? DT.Texto : DT.Apagado))
+        using (SolidBrush bd = new SolidBrush(DT.Apagado))
+        using (StringFormat sf = new StringFormat { LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter }) {
+            SizeF sz = g.MeasureString(Text, ft);
+            g.DrawString(Text, ft, bt, new RectangleF(26, 0, Width - 28, Height), sf);
+            if (!string.IsNullOrEmpty(Descricao)) g.DrawString(Descricao, fd, bd, new RectangleF(30 + sz.Width, 1, Math.Max(0, Width - 34 - sz.Width), Height), sf);
+        }
+    }
+}
+
+// Logotipo da barra lateral
+public class Logo : DControl {
+    public string Versao = "";
+    public Logo() { BackColor = DT.Lateral; Height = 64; }
+    protected override void OnPaint(PaintEventArgs e) {
+        Graphics g = e.Graphics; DT.Qualidade(g);
+        RectangleF q = new RectangleF(6, 12, 34, 34);
+        using (GraphicsPath p = DT.Arredondado(q, 9)) using (SolidBrush b = new SolidBrush(DT.Destaque)) g.FillPath(b, p);
+        using (Pen pn = new Pen(Color.White, 2.3f)) {
+            pn.LineJoin = LineJoin.Round; pn.StartCap = LineCap.Round; pn.EndCap = LineCap.Round;
+            g.DrawLines(pn, new PointF[] { new PointF(12, 29), new PointF(17, 29), new PointF(20.5f, 21), new PointF(25.5f, 37), new PointF(29, 29), new PointF(34, 29) });
+        }
+        using (Font f1 = new Font(DT.FonteUI, 13f, FontStyle.Bold))
+        using (Font f2 = new Font(DT.FonteUI, 8f))
+        using (SolidBrush bw = new SolidBrush(Color.White))
+        using (SolidBrush ba = new SolidBrush(DT.Destaque))
+        using (SolidBrush bs = new SolidBrush(DT.Suave)) {
+            g.DrawString("DIAG", f1, bw, 46, 10);
+            SizeF s = g.MeasureString("DIAG", f1);
+            g.DrawString("PC", f1, ba, 46 + s.Width - 7, 10);
+            g.DrawString("por Danilo Américo", f2, bs, 47, 32);
+        }
+    }
+}
+'@
+
+# ---------------------------------------------------------------------------
+#  Interface gráfica 2.0 (layout "Opção 4")
 # ---------------------------------------------------------------------------
 function Get-CorGui([string]$c) {
     switch ($c) {
-        'Red' { return [Drawing.Color]::FromArgb(255, 107, 107) }
-        'Yellow' { return [Drawing.Color]::FromArgb(255, 200, 87) }
-        'Green' { return [Drawing.Color]::FromArgb(91, 214, 122) }
-        'Cyan' { return [Drawing.Color]::FromArgb(79, 195, 247) }
-        'DarkCyan' { return [Drawing.Color]::FromArgb(110, 168, 211) }
-        'DarkGray' { return [Drawing.Color]::FromArgb(138, 147, 160) }
+        'Red' { return [Drawing.Color]::FromArgb(255, 120, 120) }
+        'Yellow' { return [Drawing.Color]::FromArgb(245, 190, 90) }
+        'Green' { return [Drawing.Color]::FromArgb(95, 224, 165) }
+        'Cyan' { return [Drawing.Color]::FromArgb(122, 162, 255) }
+        'DarkCyan' { return [Drawing.Color]::FromArgb(122, 150, 200) }
+        'DarkGray' { return [Drawing.Color]::FromArgb(110, 118, 134) }
         'White' { return [Drawing.Color]::White }
-        default { return [Drawing.Color]::FromArgb(200, 205, 212) }
+        default { return [Drawing.Color]::FromArgb(185, 192, 204) }
     }
 }
 
-function Add-GuiLog([string]$t, [string]$cor = 'Gray', [switch]$Negrito) {
-    $rt = $script:G.log
+function Add-RtfLinha($rt, [string]$t, $cor, $fonte) {
     if (-not $rt) { return }
     $rt.SelectionStart = $rt.TextLength
     $rt.SelectionLength = 0
-    $rt.SelectionColor = Get-CorGui $cor
-    $rt.SelectionFont = $(if ($Negrito) { $script:G.fonteNeg } else { $script:G.fonteLog })
+    $rt.SelectionColor = $cor
+    if ($fonte) { $rt.SelectionFont = $fonte }
     $rt.AppendText($t + "`r`n")
     $rt.SelectionStart = $rt.TextLength
     $rt.ScrollToCaret()
+}
+
+function Add-GuiLog([string]$t, [string]$cor = 'Gray', [switch]$Negrito) {
+    if (-not $script:G) { return }
+    Add-RtfLinha $script:G.log ('{0:HH:mm:ss}  {1}' -f (Get-Date), $t) (Get-CorGui $cor) $(if ($Negrito) { $script:G.fLogNeg } else { $script:G.fLog })
     [System.Windows.Forms.Application]::DoEvents()
 }
 
-function Get-CorTemp($v, $aten, $crit) {
-    if ($null -eq $v) { return Get-CorGui 'DarkGray' }
-    if ($v -ge $crit) { return Get-CorGui 'Red' }
-    if ($v -ge $aten) { return Get-CorGui 'Yellow' }
-    return Get-CorGui 'Green'
+function Add-GuiAchado([string]$nivel, [string]$titulo) {
+    if (-not $script:G) { return }
+    $rt = $script:G.achados
+    $rot = @{ CRITICO = ' CRÍTICO '; ATENCAO = ' ATENÇÃO '; INFO = '  INFO   '; OK = '   OK    ' }[$nivel]
+    $cor = @{ CRITICO = 'Red'; ATENCAO = 'Yellow'; INFO = 'DarkCyan'; OK = 'Green' }[$nivel]
+    $rt.SelectionStart = $rt.TextLength; $rt.SelectionLength = 0
+    $rt.SelectionColor = Get-CorGui $cor; $rt.SelectionFont = $script:G.fTag
+    $rt.AppendText($rot + '  ')
+    $rt.SelectionColor = [DT]::Texto; $rt.SelectionFont = $script:G.fAchado
+    $rt.AppendText($titulo)
+    $rt.SelectionColor = [DT]::Apagado; $rt.SelectionFont = $script:G.fTag
+    $rt.AppendText(('   {0:HH:mm}' -f (Get-Date)) + "`r`n")
+    $rt.SelectionStart = $rt.TextLength; $rt.ScrollToCaret()
+}
+
+function Set-GuiCabecalho([string]$estado) {
+    $G = $script:G
+    switch ($estado) {
+        'pronto' {
+            $G.selo.Definir('PRONTO', [Drawing.Color]::FromArgb(24, 40, 74), [Drawing.Color]::FromArgb(122, 162, 255))
+            $G.topo.Text = 'NOVO TESTE'; $G.titulo.Text = 'Escolha o tipo de teste'; $G.sub.Text = 'e os extras que quer rodar'
+            $G.b1.Text = 'INICIAR TESTE'; $G.b1.Estilo = 'Primario'; $G.b1.Visible = $true; $G.b1.Enabled = $true
+            $G.b2.Visible = $false; $G.b3.Visible = $false
+        }
+        'rodando' {
+            $G.selo.Definir('EM ANDAMENTO', [Drawing.Color]::FromArgb(42, 29, 14), [Drawing.Color]::FromArgb(251, 146, 60))
+            $G.b1.Text = 'Parar'; $G.b1.Estilo = 'Perigo'; $G.b1.Enabled = $true
+            $G.b2.Text = 'Pular etapa'; $G.b2.Estilo = 'Normal'; $G.b2.Visible = $true; $G.b2.Enabled = $true
+            $G.b3.Visible = $false
+        }
+        'fim' {
+            $cls = "$($script:VereditoCls)"
+            $fundo = @{ crit = [Drawing.Color]::FromArgb(74, 29, 32); aten = [Drawing.Color]::FromArgb(67, 52, 26) }[$cls]; if (-not $fundo) { $fundo = [Drawing.Color]::FromArgb(23, 58, 43) }
+            $txt = @{ crit = [Drawing.Color]::FromArgb(255, 138, 138); aten = [Drawing.Color]::FromArgb(245, 177, 76) }[$cls]; if (-not $txt) { $txt = [Drawing.Color]::FromArgb(95, 224, 165) }
+            $G.selo.Definir('CONCLUÍDO', $fundo, $txt)
+            $G.topo.Text = ('{0} · {1:dd/MM HH:mm}' -f $G.topo.Text.Split('·')[0].Trim(), (Get-Date))
+            $G.titulo.Text = "$($script:Veredito)"; $G.sub.Text = ''
+            $G.b1.Text = 'Abrir relatório'; $G.b1.Estilo = 'Primario'; $G.b1.Enabled = $true
+            $G.b2.Text = 'Laudo PDF'; $G.b2.Estilo = 'Normal'; $G.b2.Visible = $true; $G.b2.Enabled = $true
+            $G.b3.Text = 'Novo teste'; $G.b3.Visible = $true
+        }
+    }
+    foreach ($b in $G.b1, $G.b2, $G.b3) { $b.Invalidate() }
+    $G.cabBotoes.PerformLayout()
 }
 
 function Update-GuiLeitura($s, [string]$extra, [double]$resta, [double]$total) {
     $G = $script:G
-    $G.cpuT.Text = Fmt $s.CpuTemp ' °C'
-    $G.cpuT.ForeColor = Get-CorTemp $s.CpuTemp $LIM.CpuAtencao $LIM.CpuCritico
-    $G.cpuI.Text = 'Carga {0}   {1}' -f (Fmt $s.CpuLoad '%'), $(if ($s.CpuClock) { '{0:N2} GHz' -f ($s.CpuClock / 1000) } else { '' })
-    $G.gpuT.Text = Fmt $s.GpuTemp ' °C'
-    $G.gpuT.ForeColor = Get-CorTemp $s.GpuTemp $LIM.GpuAtencao $LIM.GpuCritico
-    $G.gpuI.Text = 'Carga {0}   {1}' -f (Fmt $s.GpuLoad '%'), $(if ($null -ne $s.GpuFps) { '{0:N0} FPS' -f $s.GpuFps } else { '' })
-    $G.ramT.Text = Fmt $s.RamUso '%'
-    $G.ramI.Text = 'SSD/HD {0}' -f (Fmt $s.DiscoTemp ' °C')
-    $G.resta.Text = ('Resta {0}    {1}' -f (Format-Duracao $resta), $extra)
-    if ($total -gt 0) { $G.prog.Value = [int][Math]::Max(0, [Math]::Min(100, ($total - $resta) / $total * 100)) }
+    $nan = [double]::NaN
+    $ct = $(if ($null -ne $s.CpuTemp) { [double]$s.CpuTemp } else { $nan })
+    $l1 = '{0}{1}' -f (Fmt $s.CpuLoad '%'), $(if ($s.CpuClock) { ' · {0:N2} GHz' -f ($s.CpuClock / 1000) } else { '' })
+    $G.mCpu.Definir($(if ([double]::IsNaN($ct)) { '--' } else { '{0:N0}°' -f $ct }), $(if ([double]::IsNaN($ct)) { 0 } else { $ct / 110 }), [DT]::CorTemp($ct, $LIM.CpuAtencao, $LIM.CpuCritico), [DT]::CorTemp($ct, $LIM.CpuAtencao, $LIM.CpuCritico), $l1, $(if ($null -ne $s.CpuPower) { '{0:N0} W' -f $s.CpuPower } else { '' }))
+    $gt = $(if ($null -ne $s.GpuTemp) { [double]$s.GpuTemp } else { $nan })
+    $G.mGpu.Definir($(if ([double]::IsNaN($gt)) { '--' } else { '{0:N0}°' -f $gt }), $(if ([double]::IsNaN($gt)) { 0 } else { $gt / 110 }), [DT]::CorTemp($gt, $LIM.GpuAtencao, $LIM.GpuCritico), [DT]::CorTemp($gt, $LIM.GpuAtencao, $LIM.GpuCritico), ('{0} · {1}' -f $script:GpuCurta, (Fmt $s.GpuLoad '%')), $(if ($null -ne $s.GpuHotspot) { 'hot spot {0:N0}°' -f $s.GpuHotspot } elseif ($null -ne $s.GpuFps) { '{0:N0} FPS' -f $s.GpuFps } else { '' }))
+    $ru = $(if ($null -ne $s.RamUso) { [double]$s.RamUso } else { 0 })
+    $G.mRam.Definir(('{0:N0}%' -f $ru), $ru / 100, [DT]::Destaque, [DT]::Texto, $(if ($script:RamTotalGB) { '{0:N1} / {1:N0} GB' -f ($script:RamTotalGB * $ru / 100), $script:RamTotalGB } else { '' }), $(if ($null -ne $s.DiscoTemp) { 'SSD {0:N0} °C' -f $s.DiscoTemp } else { '' }))
+    if ($null -ne $s.V12) {
+        $ok = ($s.V12 -ge 11.4 -and $s.V12 -le 12.6)
+        $G.m4.Titulo = 'Fonte +12V'
+        $G.m4.Definir(('{0:N2}' -f $s.V12), (($s.V12 - 11) / 2), $(if ($ok) { [DT]::Verde } else { [DT]::Vermelho }), [DT]::Texto, $(if ($ok) { 'dentro do limite' } else { 'FORA do limite' }), $(if ($null -ne $s.FanCpu) { 'fan {0:N0} rpm' -f $s.FanCpu } else { '' }))
+    } elseif ($null -ne $s.Bateria) {
+        $G.m4.Titulo = 'Bateria'
+        $G.m4.Definir(('{0:N0}%' -f $s.Bateria), ($s.Bateria / 100), $(if ($s.Bateria -ge 30) { [DT]::Verde } else { [DT]::Amarelo }), [DT]::Texto, $(if ($script:BatSaude) { "saúde $($script:BatSaude)" } else { '' }), '')
+    } elseif ($null -ne $s.FanCpu) {
+        $G.m4.Titulo = 'Ventoinha CPU'
+        $G.m4.Definir(('{0:N0}' -f $s.FanCpu), ($s.FanCpu / 3000), [DT]::Verde, [DT]::Texto, 'rpm', '')
+    }
+    $G.sub.Text = "$extra   ·   resta $(Format-Duracao $resta)"
+    if ($script:TotalPlanejado -gt 0) {
+        $dec = ((Get-Date) - $script:InicioGeral).TotalSeconds
+        $G.sens.Progresso = [Math]::Min(0.99, $dec / $script:TotalPlanejado)
+        $G.sens.TextoProgresso = '{0:N0}% · ~{1} min' -f ($G.sens.Progresso * 100), [Math]::Max(0, [int](($script:TotalPlanejado - $dec) / 60))
+    }
+    $G.graf.Adicionar($(if ($null -ne $s.CpuTemp) { [double]$s.CpuTemp } else { $nan }), $(if ($null -ne $s.GpuTemp) { [double]$s.GpuTemp } else { $nan }), $(if ($null -ne $s.DiscoTemp) { [double]$s.DiscoTemp } else { $nan }))
+    Update-GuiSensores $s
     [System.Windows.Forms.Application]::DoEvents()
 }
 
-function New-Ctl([string]$tipo, [string]$texto, [int]$x, [int]$y, [int]$w, [int]$h) {
-    $c = New-Object "System.Windows.Forms.$tipo"
-    if ($texto) { $c.Text = $texto }
-    $c.Location = New-Object Drawing.Point($x, $y)
-    $c.Size = New-Object Drawing.Size($w, $h)
-    return $c
+function Update-GuiSensores($s) {
+    $t = $script:G.sens
+    $t.Limpar()
+    $mx = $script:MaxSens
+    $linhas = @(
+        @('CPU Package', 'CpuTemp', ' °C', 0, 'temp'), @('CPU Clock', 'CpuClock', ' GHz', 2, 'ghz'), @('CPU Power', 'CpuPower', ' W', 0, ''),
+        @('Vcore', 'Vcore', ' V', 3, ''), @('+12V', 'V12', ' V', 2, 'v12'), @('+5V', 'V5', ' V', 2, 'v5'), @('+3,3V', 'V33', ' V', 2, 'v33'),
+        @('Fan CPU', 'FanCpu', ' rpm', 0, ''), @('GPU Core', 'GpuTemp', ' °C', 0, 'gtemp'), @('GPU Hot Spot', 'GpuHotspot', ' °C', 0, ''),
+        @('Fan GPU', 'GpuFan', ' rpm', 0, ''), @('VRAM usada', 'VramUsada', ' MB', 0, ''), @('SSD', 'DiscoTemp', ' °C', 0, ''), @('RAM em uso', 'RamUso', '%', 0, '')
+    )
+    foreach ($l in $linhas) {
+        $v = $s.($l[1]); $m = $mx[$l[1]]
+        if ($null -eq $v -and $null -eq $m) { continue }
+        $fmt = "{0:N$($l[3])}"
+        $div = $(if ($l[4] -eq 'ghz') { 1000 } else { 1 })
+        $atual = $(if ($null -ne $v) { ($fmt -f ([double]$v / $div)) + $l[2] } else { '--' })
+        $max = $(if ($null -ne $m) { $fmt -f ([double]$m / $div) } else { '' })
+        $cor = [DT]::Texto
+        switch ($l[4]) {
+            'temp' { if ($null -ne $v) { $cor = [DT]::CorTemp([double]$v, $LIM.CpuAtencao, $LIM.CpuCritico) } }
+            'gtemp' { if ($null -ne $v) { $cor = [DT]::CorTemp([double]$v, $LIM.GpuAtencao, $LIM.GpuCritico) } }
+            'v12' { if ($null -ne $v) { $cor = $(if ($v -ge 11.4 -and $v -le 12.6) { [DT]::Lima } else { [DT]::Vermelho }) } }
+            'v5' { if ($null -ne $v) { $cor = $(if ($v -ge 4.75 -and $v -le 5.25) { [DT]::Lima } else { [DT]::Vermelho }) } }
+            'v33' { if ($null -ne $v) { $cor = $(if ($v -ge 3.135 -and $v -le 3.465) { [DT]::Lima } else { [DT]::Vermelho }) } }
+        }
+        $t.Linha($l[0], $atual, $max, $cor)
+    }
+    foreach ($p in @($script:PcieRepouso)) { if ($p) { $t.Linha("PCIe $($p.Tipo)", ('Gen{0} x{1}' -f $p.GenAtual, $p.LarguraAtual), '', [DT]::Texto) } }
+    if ($null -ne $script:LatenciaMax) { $t.Linha('Latência (pico)', ('{0:N1} ms' -f $script:LatenciaMax), '', [DT]::Texto) }
+    $t.Atualizar()
 }
 
-function New-Card([string]$titulo, [int]$x, [int]$y) {
-    $p = New-Ctl 'Panel' '' $x $y 200 112
-    $p.BackColor = [Drawing.Color]::FromArgb(36, 39, 47)
-    $t = New-Ctl 'Label' $titulo 12 8 180 20
-    $t.ForeColor = Get-CorGui 'DarkGray'; $t.Font = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold)
-    $v = New-Ctl 'Label' '--' 10 28 185 44
-    $v.Font = New-Object Drawing.Font('Segoe UI Semibold', 22); $v.ForeColor = Get-CorGui 'DarkGray'
-    $i = New-Ctl 'Label' '' 12 78 185 22
-    $i.ForeColor = Get-CorGui 'Gray'
-    $p.Controls.AddRange(@($t, $v, $i))
-    return @($p, $v, $i)
+function New-Lbl([string]$texto, [int]$x, [int]$y, [int]$w, [int]$h, [float]$tam = 9.5, [string]$estilo = 'Regular', $cor = $null, [string]$fonte = 'Segoe UI') {
+    $l = New-Object Windows.Forms.Label
+    $l.Text = $texto; $l.Location = New-Object Drawing.Point($x, $y); $l.Size = New-Object Drawing.Size($w, $h)
+    $l.Font = New-Object Drawing.Font($fonte, $tam, [Drawing.FontStyle]$estilo)
+    $l.ForeColor = $(if ($cor) { $cor } else { [DT]::Texto }); $l.BackColor = [Drawing.Color]::Transparent
+    return $l
+}
+
+function New-CaixaTexto([int]$x, [int]$y, [int]$w, [string]$valor = '', [switch]$Multi) {
+    $t = New-Object Windows.Forms.TextBox
+    $t.Location = New-Object Drawing.Point($x, $y); $t.Width = $w
+    $t.BackColor = [Drawing.Color]::FromArgb(28, 32, 41); $t.ForeColor = [DT]::Texto; $t.BorderStyle = 'FixedSingle'
+    $t.Font = New-Object Drawing.Font('Segoe UI', 10)
+    if ($Multi) { $t.Multiline = $true; $t.Height = 90; $t.ScrollBars = 'Vertical' }
+    $t.Text = $valor
+    return $t
+}
+
+function New-Dialogo([string]$titulo, [int]$w, [int]$h) {
+    $d = New-Object Windows.Forms.Form
+    $d.Text = $titulo; $d.ClientSize = New-Object Drawing.Size($w, $h); $d.StartPosition = 'CenterParent'
+    $d.FormBorderStyle = 'FixedDialog'; $d.MaximizeBox = $false; $d.MinimizeBox = $false
+    $d.BackColor = [DT]::Lateral; $d.ForeColor = [DT]::Texto; $d.Font = New-Object Drawing.Font('Segoe UI', 9.5)
+    return $d
+}
+
+function Show-ConfigDialog {
+    $cfg = Get-Config
+    $d = New-Dialogo 'DiagPC - configurações' 480 420
+    $d.Controls.Add((New-Lbl 'Dados da empresa (aparecem no laudo PDF)' 20 16 440 22 10.5 'Bold'))
+    $campos = @(@('Nome da empresa', 'EmpresaNome'), @('Telefone / WhatsApp', 'EmpresaTelefone'), @('Endereço / CNPJ', 'EmpresaEndereco'), @('Técnico responsável', 'Tecnico'))
+    $y = 50; $tb = @{}
+    foreach ($c in $campos) {
+        $d.Controls.Add((New-Lbl $c[0] 20 ($y + 3) 150 22 9.5 'Regular' ([DT]::Suave)))
+        $tb[$c[1]] = New-CaixaTexto 170 $y 290 "$($cfg[$c[1]])"; $d.Controls.Add($tb[$c[1]]); $y += 38
+    }
+    $d.Controls.Add((New-Lbl 'Logotipo' 20 ($y + 3) 150 22 9.5 'Regular' ([DT]::Suave)))
+    $tLogo = New-CaixaTexto 170 $y 200 "$($cfg.Logo)"; $d.Controls.Add($tLogo)
+    $bLogo = New-Object Botao; $bLogo.Text = 'Escolher...'; $bLogo.Location = New-Object Drawing.Point(376, ($y - 3)); $bLogo.Size = New-Object Drawing.Size(84, 32); $bLogo.Font = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold); $bLogo.BackColor = [DT]::Lateral
+    $bLogo.Add_Click({ $o = New-Object Windows.Forms.OpenFileDialog; $o.Filter = 'Imagens|*.png;*.jpg;*.jpeg;*.svg;*.gif'; if ($o.ShowDialog() -eq 'OK') { $tLogo.Text = $o.FileName } }.GetNewClosure())
+    $d.Controls.Add($bLogo); $y += 54
+    $mPawn = New-Object Marca; $mPawn.Text = 'Manter o driver PawnIO instalado depois do teste'; $mPawn.Location = New-Object Drawing.Point(20, $y); $mPawn.Size = New-Object Drawing.Size(440, 26); $mPawn.BackColor = [DT]::Lateral; $mPawn.Marcado = [bool]$cfg.ManterPawnIO
+    $d.Controls.Add($mPawn)
+    $d.Controls.Add((New-Lbl 'Desmarcado (recomendado no PC do cliente): o DiagPC instala só durante o teste e remove no fim.' 46 ($y + 26) 414 36 8.5 'Regular' ([DT]::Apagado)))
+    $ok = New-Object Botao; $ok.Text = 'Salvar'; $ok.Estilo = 'Primario'; $ok.Location = New-Object Drawing.Point(300, 370); $ok.Size = New-Object Drawing.Size(160, 38); $ok.BackColor = [DT]::Lateral
+    $ok.Add_Click({ $d.DialogResult = 'OK'; $d.Close() }.GetNewClosure())
+    $d.Controls.Add($ok)
+    if ($d.ShowDialog($script:G.f) -eq 'OK') {
+        foreach ($c in $campos) { $cfg[$c[1]] = $tb[$c[1]].Text.Trim() }
+        $cfg.Logo = $tLogo.Text.Trim(); $cfg.ManterPawnIO = $mPawn.Marcado
+        Save-Config $cfg
+    }
+}
+
+function Show-LaudoDialog {
+    if (-not $script:ArqHtml -or -not (Test-Path $script:ArqHtml)) { [Windows.Forms.MessageBox]::Show('Rode um teste primeiro: o laudo usa o resultado do último teste desta janela.', 'DiagPC') | Out-Null; return }
+    $cfg = Get-Config
+    $d = New-Dialogo 'DiagPC - laudo técnico em PDF' 500 430
+    $d.Controls.Add((New-Lbl 'Laudo técnico para o cliente' 20 16 460 22 10.5 'Bold'))
+    if (-not $cfg.EmpresaNome) { $d.Controls.Add((New-Lbl 'Dica: preencha os dados da sua empresa e o logotipo em Configurações.' 20 40 460 20 8.5 'Regular' ([DT]::Amarelo))) }
+    $eq = "$($script:Inv['Computador'])" -replace '^[^-]+-\s*', ''
+    $campos = @(@('Cliente', 'Cliente', ''), @('Telefone do cliente', 'Telefone', ''), @('Nº da OS', 'OS', ''), @('Equipamento', 'Equipamento', $eq))
+    $y = 68; $tb = @{}
+    foreach ($c in $campos) {
+        $d.Controls.Add((New-Lbl $c[0] 20 ($y + 3) 150 22 9.5 'Regular' ([DT]::Suave)))
+        $tb[$c[1]] = New-CaixaTexto 170 $y 310 $c[2]; $d.Controls.Add($tb[$c[1]]); $y += 38
+    }
+    $d.Controls.Add((New-Lbl 'Observações / serviço' 20 ($y + 3) 150 22 9.5 'Regular' ([DT]::Suave)))
+    $tObs = New-CaixaTexto 170 $y 310 '' -Multi; $d.Controls.Add($tObs)
+    $ok = New-Object Botao; $ok.Text = 'Gerar PDF'; $ok.Estilo = 'Primario'; $ok.Location = New-Object Drawing.Point(320, 378); $ok.Size = New-Object Drawing.Size(160, 38); $ok.BackColor = [DT]::Lateral
+    $ok.Add_Click({ $d.DialogResult = 'OK'; $d.Close() }.GetNewClosure())
+    $d.Controls.Add($ok)
+    if ($d.ShowDialog($script:G.f) -eq 'OK') {
+        $dados = @{}; foreach ($c in $campos) { $dados[$c[1]] = $tb[$c[1]].Text.Trim() }; $dados.Obs = $tObs.Text.Trim()
+        $script:G.f.Cursor = 'WaitCursor'
+        $arq = New-Laudo $dados
+        $script:G.f.Cursor = 'Default'
+        Add-GuiLog "Laudo gerado: $arq" 'Green'
+        Start-Process $arq
+    }
+}
+
+function Get-ListaEtapas {
+    $l = @('Repouso')
+    if (Test-Extra 'Latencia') { $l += 'Latencia' }
+    $l += 'Coleta'
+    if (-not $script:SemDisco) { $l += 'SSD' }
+    if (-not $script:SemRAM) { $l += 'RAM' }
+    if (-not $script:SemCPU) { $l += 'CPU' }
+    if (-not $script:SemVRAM) { $l += 'VRAM' }
+    if (-not $script:SemGPU) { $l += 'GPU' }
+    if (-not $script:SemCPU -and -not $script:SemGPU) { $l += 'Combo' }
+    if ($script:Modo -eq 'Vigia') { $l += 'Vigia' }
+    if ((Test-Extra 'Bateria') -and $script:TemBateria) { $l += 'Bateria' }
+    return $l
+}
+
+function Read-SelecaoGui {
+    $G = $script:G
+    $sel = $G.modos | Where-Object { $_.Selecionado } | Select-Object -First 1
+    $script:Modo = $(if ($sel) { "$($sel.Tag)" } else { 'Completo' })
+    $gs = $G.subGpu | Where-Object { $_.Selecionado } | Select-Object -First 1
+    $script:TesteGPU = $(if ($gs) { "$($gs.Tag)" } else { 'Completo' })
+    $script:MinutosEscolhido = [int]$G.nMin.Value
+    $script:SemRAM = -not $G.ckRam.Marcado; $script:SemCPU = -not $G.ckCpu.Marcado; $script:SemVRAM = -not $G.ckVram.Marcado
+    $script:SemGPU = -not $G.ckGpu.Marcado; $script:SemDisco = -not $G.ckDisco.Marcado
+    foreach ($k in $ExtrasInfo.Keys) { $script:Extras[$k] = $G.extras[$k].Marcado }
+    $script:DiasLogs = [int]$G.nDias.Value
+}
+
+function Update-GuiOpcoes {
+    $G = $script:G
+    if ($G.atualizando) { return }
+    $G.atualizando = $true
+    $sel = $G.modos | Where-Object { $_.Selecionado } | Select-Object -First 1
+    $m = "$($sel.Tag)"
+    $gs = "$(($G.subGpu | Where-Object { $_.Selecionado } | Select-Object -First 1).Tag)"
+    $G.pGpu.Visible = ($m -eq 'PlacaVideo')
+    $pers = ($m -eq 'Personalizado')
+    $testes = @($G.ckRam, $G.ckCpu, $G.ckVram, $G.ckGpu, $G.ckDisco)
+    foreach ($c in $testes) { $c.Enabled = $pers }
+    $G.nMin.Enabled = ($m -in 'Personalizado', 'PlacaVideo', 'Vigia')
+    $marcar = @{
+        Rapido = @(1, 1, 0, 1, 1); Completo = @(1, 1, 1, 1, 1); Diagnostico = @(0, 0, 0, 0, 0); Vigia = @(0, 0, 0, 0, 0)
+        PlacaVideo = @(0, 0, 1, $(if ($gs -eq 'Completo') { 1 } else { 0 }), 0)
+    }
+    if ($marcar.ContainsKey($m)) { for ($i = 0; $i -lt 5; $i++) { $testes[$i].Marcado = [bool]$marcar[$m][$i] } }
+    if ($m -ne $G.ultimoModo -or ($m -eq 'PlacaVideo' -and $gs -ne $G.ultimoGpu)) {
+        $min = @{ Rapido = 10; Completo = 35; Diagnostico = 2; Vigia = 120; Personalizado = 45 }[$m]
+        if ($m -eq 'PlacaVideo') { $min = @{ Vram = 10; Gradual = 8; Completo = 20 }[$gs] }
+        if ($min) { $G.nMin.Value = [Math]::Max($G.nMin.Minimum, [Math]::Min($G.nMin.Maximum, $min)) }
+        $G.ultimoModo = $m; $G.ultimoGpu = $gs
+    }
+    $G.atualizando = $false
+    Read-SelecaoGui
+    if ($script:Modo -eq 'Rapido' -or $script:Modo -eq 'Diagnostico') { $script:SemVRAM = $true }
+    if ($script:Modo -eq 'PlacaVideo') { $script:SemCPU = $true; $script:SemRAM = $true; $script:SemDisco = $true }
+    $chaves = Get-ListaEtapas
+    $G.etapas.Definir([string[]]@($chaves | ForEach-Object { $NomesEtapa[$_] }))
 }
 
 function Show-Gui {
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     [System.Windows.Forms.Application]::EnableVisualStyles()
+    if (-not ('Medidor' -as [type])) { Add-Type -TypeDefinition $CodigoGui -ReferencedAssemblies System.Windows.Forms, System.Drawing -Language CSharp -ErrorAction Stop }
     $script:Gui = $true
+    $script:TemBateria = [bool](Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue)
+    $script:RamTotalGB = [Math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
 
-    # no modo gráfico, toda mensagem de texto vai para o log da janela
     function script:Write-Host {
         param([Parameter(Position = 0, ValueFromPipeline = $true)]$Object, [switch]$NoNewline, $ForegroundColor, $BackgroundColor, $Separator)
         $t = "$Object"
         if (-not $t.Trim() -or $t.StartsWith("`r")) { return }
-        Add-GuiLog $t.TrimEnd() $(if ($ForegroundColor) { "$ForegroundColor" } else { 'Gray' })
+        Add-GuiLog $t.Trim() $(if ($ForegroundColor) { "$ForegroundColor" } else { 'Gray' })
     }
 
-    $fundo = [Drawing.Color]::FromArgb(24, 26, 31)
-    $painel = [Drawing.Color]::FromArgb(31, 34, 41)
-    $azul = [Drawing.Color]::FromArgb(47, 111, 219)
-    $G = @{}
-    $script:G = $G
-    $G.fonteLog = New-Object Drawing.Font('Consolas', 9.5)
-    $G.fonteNeg = New-Object Drawing.Font('Consolas', 9.5, [Drawing.FontStyle]::Bold)
+    $G = @{}; $script:G = $G
+    $G.fLog = New-Object Drawing.Font('Consolas', 9.25)
+    $G.fLogNeg = New-Object Drawing.Font('Consolas', 9.25, [Drawing.FontStyle]::Bold)
+    $G.fTag = New-Object Drawing.Font('Consolas', 8.75, [Drawing.FontStyle]::Bold)
+    $G.fAchado = New-Object Drawing.Font('Segoe UI', 9.75)
 
     $f = New-Object Windows.Forms.Form
-    $f.Text = "DiagPC v$VersaoDiag - feito por Danilo Américo"
-    $f.ClientSize = New-Object Drawing.Size(1000, 740)
-    $f.StartPosition = 'CenterScreen'
-    $f.FormBorderStyle = 'FixedSingle'
-    $f.MaximizeBox = $false
-    $f.BackColor = $fundo
-    $f.ForeColor = Get-CorGui 'Gray'
-    $f.Font = New-Object Drawing.Font('Segoe UI', 9.5)
     $G.f = $f
+    $wa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $f.Text = "DiagPC v$VersaoDiag - feito por Danilo Américo"
+    $f.ClientSize = New-Object Drawing.Size([Math]::Min(1140, $wa.Width - 40), [Math]::Min(750, $wa.Height - 50))
+    $f.MinimumSize = New-Object Drawing.Size(1000, 640)
+    $f.StartPosition = 'CenterScreen'
+    $f.BackColor = [DT]::Fundo; $f.ForeColor = [DT]::Texto
+    $f.Font = New-Object Drawing.Font('Segoe UI', 9.5)
 
-    # Cabeçalho
-    $tit = New-Ctl 'Label' 'DiagPC' 22 12 200 44
-    $tit.Font = New-Object Drawing.Font('Segoe UI Semibold', 24); $tit.ForeColor = [Drawing.Color]::White
-    $sub = New-Ctl 'Label' 'Diagnóstico e teste de estresse de hardware   ·   feito por Danilo Américo' 25 56 600 22
-    $sub.ForeColor = Get-CorGui 'DarkGray'
-    $ver = New-Ctl 'Label' "versão $VersaoDiag" 820 22 160 24
-    $ver.TextAlign = 'MiddleRight'; $ver.ForeColor = Get-CorGui 'Cyan'; $ver.Font = New-Object Drawing.Font('Segoe UI Semibold', 11)
-    $pcl = New-Ctl 'Label' $env:COMPUTERNAME 700 50 280 22
-    $pcl.TextAlign = 'MiddleRight'; $pcl.ForeColor = Get-CorGui 'DarkGray'
-    $f.Controls.AddRange(@($tit, $sub, $ver, $pcl))
+    $raiz = New-Object Windows.Forms.TableLayoutPanel
+    $raiz.Dock = 'Fill'; $raiz.ColumnCount = 2; $raiz.RowCount = 1; $raiz.BackColor = [DT]::Fundo; $raiz.Margin = 0; $raiz.Padding = 0
+    [void]$raiz.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Absolute', 204)))
+    [void]$raiz.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent', 100)))
+    [void]$raiz.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent', 100)))
+    $f.Controls.Add($raiz)
 
-    # Configuração
-    $cfg = New-Ctl 'Panel' '' 20 92 300 628
-    $cfg.BackColor = $painel
-    $f.Controls.Add($cfg)
-    $negrito = New-Object Drawing.Font('Segoe UI', 9, [Drawing.FontStyle]::Bold)
-    $l = New-Ctl 'Label' 'MODO' 16 12 260 20; $l.ForeColor = Get-CorGui 'DarkGray'; $l.Font = $negrito; $cfg.Controls.Add($l)
-    $G.rbR = New-Ctl 'RadioButton' 'Rápido  (~10 min)' 18 36 260 24
-    $G.rbC = New-Ctl 'RadioButton' 'Completo  (~35 min, recomendado)' 18 60 270 24
-    $G.rbP = New-Ctl 'RadioButton' 'Personalizado' 18 84 260 24
-    $G.rbD = New-Ctl 'RadioButton' 'Só diagnóstico  (~2 min, sem estresse)' 18 108 275 24
-    $G.rbV = New-Ctl 'RadioButton' 'Só placa de vídeo' 18 132 260 24
-    $G.rbC.Checked = $true
-    $cfg.Controls.AddRange(@($G.rbR, $G.rbC, $G.rbP, $G.rbD, $G.rbV))
-    $G.pV = New-Ctl 'Panel' '' 38 156 255 50
-    $G.rbVv = New-Ctl 'RadioButton' 'Só memória de vídeo (VRAM)' 0 0 250 24
-    $G.rbVc = New-Ctl 'RadioButton' 'Completo (estresse + VRAM)' 0 24 250 24
-    $G.rbVc.Checked = $true
-    $G.pV.Controls.AddRange(@($G.rbVv, $G.rbVc))
-    $cfg.Controls.Add($G.pV)
-
-    $l = New-Ctl 'Label' 'TESTES' 16 214 260 20; $l.ForeColor = Get-CorGui 'DarkGray'; $l.Font = $negrito; $cfg.Controls.Add($l)
-    $G.ckRam = New-Ctl 'CheckBox' 'Memória RAM' 18 238 260 24
-    $G.ckCpu = New-Ctl 'CheckBox' 'Processador (estresse)' 18 262 260 24
-    $G.ckVram = New-Ctl 'CheckBox' 'Memória de vídeo (VRAM)' 18 286 260 24
-    $G.ckGpu = New-Ctl 'CheckBox' 'Placa de vídeo (estresse)' 18 310 260 24
-    $G.ckDisco = New-Ctl 'CheckBox' 'SSD/HD (gravação e leitura)' 18 334 260 24
-    $cfg.Controls.AddRange(@($G.ckRam, $G.ckCpu, $G.ckVram, $G.ckGpu, $G.ckDisco))
-
-    $l = New-Ctl 'Label' 'Duração (min)' 18 374 120 22; $cfg.Controls.Add($l)
-    $G.nMin = New-Ctl 'NumericUpDown' '' 180 372 90 24
-    $G.nMin.Minimum = 5; $G.nMin.Maximum = 480; $G.nMin.Value = 30
-    $l2 = New-Ctl 'Label' 'Logs analisados (dias)' 18 404 150 22; $cfg.Controls.Add($l2)
-    $G.nDias = New-Ctl 'NumericUpDown' '' 180 402 90 24
-    $G.nDias.Minimum = 1; $G.nDias.Maximum = 365; $G.nDias.Value = $script:DiasLogs
-    $cfg.Controls.AddRange(@($G.nMin, $G.nDias))
-
-    $G.btnIni = New-Ctl 'Button' 'INICIAR TESTE' 16 440 268 48
-    $G.btnIni.FlatStyle = 'Flat'; $G.btnIni.BackColor = $azul; $G.btnIni.ForeColor = [Drawing.Color]::White
-    $G.btnIni.FlatAppearance.BorderSize = 0; $G.btnIni.Font = New-Object Drawing.Font('Segoe UI Semibold', 12)
-    $G.btnPular = New-Ctl 'Button' 'Pular etapa' 16 498 130 34
-    $G.btnParar = New-Ctl 'Button' 'Parar' 154 498 130 34
-    $G.btnRel = New-Ctl 'Button' 'Abrir relatório' 16 540 130 34
-    $G.btnPasta = New-Ctl 'Button' 'Abrir pasta' 154 540 130 34
-    foreach ($b in $G.btnPular, $G.btnParar, $G.btnRel, $G.btnPasta) {
-        $b.FlatStyle = 'Flat'; $b.BackColor = [Drawing.Color]::FromArgb(44, 48, 58); $b.ForeColor = [Drawing.Color]::White
-        $b.FlatAppearance.BorderColor = [Drawing.Color]::FromArgb(60, 65, 78); $b.Enabled = $false
+    # ---- barra lateral ----
+    $lat = New-Object Windows.Forms.TableLayoutPanel
+    $lat.Dock = 'Fill'; $lat.BackColor = [DT]::Lateral; $lat.Margin = 0; $lat.Padding = New-Object Windows.Forms.Padding(12, 10, 12, 12)
+    $lat.ColumnCount = 1; $lat.RowCount = 3
+    [void]$lat.RowStyles.Add((New-Object Windows.Forms.RowStyle('Absolute', 74)))
+    [void]$lat.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent', 100)))
+    [void]$lat.RowStyles.Add((New-Object Windows.Forms.RowStyle('Absolute', 92)))
+    $logo = New-Object Logo; $logo.Dock = 'Fill'
+    $lat.Controls.Add($logo, 0, 0)
+    $nav = New-Object Windows.Forms.FlowLayoutPanel
+    $nav.Dock = 'Fill'; $nav.FlowDirection = 'TopDown'; $nav.WrapContents = $false; $nav.BackColor = [DT]::Lateral; $nav.Margin = 0
+    $G.menu = @{}
+    $itens = @(@('mon', 'Monitor e testes', [char]0xE9D9), @('res', 'Resultados', [char]0xE8A5), @('laudo', 'Laudo PDF', [char]0xE749), @('ad', 'Antes e depois', [char]0xE81C), @('log', 'Log completo', [char]0xE7C3), @('cfg', 'Configurações', [char]0xE713))
+    foreach ($it in $itens) {
+        $b = New-Object ItemMenu; $b.Text = $it[1]; $b.Icone = "$($it[2])"; $b.Width = 178; $b.Margin = New-Object Windows.Forms.Padding(0, 0, 0, 3); $b.Tag = $it[0]
+        $b.Selecionado = ($it[0] -eq 'mon')
+        $nav.Controls.Add($b); $G.menu[$it[0]] = $b
     }
-    $G.btnPasta.Enabled = $true
-    $cfg.Controls.AddRange(@($G.btnIni, $G.btnPular, $G.btnParar, $G.btnRel, $G.btnPasta))
-    $dica = New-Ctl 'Label' 'Feche os programas e não use o PC durante o teste. Notebook: deixe na tomada. Se o PC desligar sozinho, ligue e rode de novo: o DiagPC registra em que etapa foi.' 16 582 270 44
-    $dica.ForeColor = Get-CorGui 'DarkGray'; $dica.Font = New-Object Drawing.Font('Segoe UI', 8)
-    $cfg.Controls.Add($dica)
+    $lat.Controls.Add($nav, 0, 1)
+    $info = New-Object Cartao; $info.Dock = 'Fill'; $info.Preenchimento = [Drawing.Color]::FromArgb(29, 33, 41); $info.BackColor = [DT]::Lateral; $info.Margin = 0
+    $tipo = $(if ($script:TemBateria) { 'Notebook' } else { 'Desktop' })
+    $os = (Get-CimInstance Win32_OperatingSystem).Caption -replace 'Microsoft ', ''
+    $li = New-Lbl "$env:COMPUTERNAME`n$tipo · $os" 12 10 160 40 8.75 'Regular' ([DT]::Suave); $info.Controls.Add($li)
+    $lv = New-Lbl "versão $VersaoDiag" 12 54 160 20 9 'Bold' ([DT]::Destaque); $info.Controls.Add($lv)
+    $lat.Controls.Add($info, 0, 2)
+    $raiz.Controls.Add($lat, 0, 0)
 
-    # Leituras
-    $c1 = New-Card 'PROCESSADOR' 340 92; $G.cpuT = $c1[1]; $G.cpuI = $c1[2]
-    $c2 = New-Card 'PLACA DE VÍDEO' 554 92; $G.gpuT = $c2[1]; $G.gpuI = $c2[2]
-    $c3 = New-Card 'MEMÓRIA EM USO' 768 92; $G.ramT = $c3[1]; $G.ramI = $c3[2]
-    $f.Controls.AddRange(@($c1[0], $c2[0], $c3[0]))
+    # ---- área principal ----
+    $main = New-Object Windows.Forms.TableLayoutPanel
+    $main.Dock = 'Fill'; $main.BackColor = [DT]::Fundo; $main.Margin = 0; $main.Padding = New-Object Windows.Forms.Padding(20, 14, 20, 16)
+    $main.ColumnCount = 1; $main.RowCount = 4
+    foreach ($h in @(@('Absolute', 66), @('Absolute', 104), @('Absolute', 42), @('Percent', 100))) { [void]$main.RowStyles.Add((New-Object Windows.Forms.RowStyle($h[0], $h[1]))) }
+    $raiz.Controls.Add($main, 1, 0)
 
-    $G.etapa = New-Ctl 'Label' 'Pronto para iniciar' 340 216 640 24
-    $G.etapa.Font = New-Object Drawing.Font('Segoe UI Semibold', 11); $G.etapa.ForeColor = [Drawing.Color]::White
-    $G.resta = New-Ctl 'Label' '' 340 240 640 22
-    $G.prog = New-Ctl 'ProgressBar' '' 340 266 640 10
-    $G.log = New-Ctl 'RichTextBox' '' 340 288 640 432
-    $G.log.ReadOnly = $true; $G.log.BorderStyle = 'None'; $G.log.BackColor = [Drawing.Color]::FromArgb(18, 20, 24)
-    $G.log.ForeColor = Get-CorGui 'Gray'; $G.log.Font = $G.fonteLog; $G.log.DetectUrls = $false
-    $f.Controls.AddRange(@($G.etapa, $G.resta, $G.prog, $G.log))
+    # cabeçalho
+    $cab = New-Object Windows.Forms.Panel; $cab.Dock = 'Fill'; $cab.Margin = 0; $cab.BackColor = [DT]::Fundo
+    $G.selo = New-Object Selo; $G.selo.Location = New-Object Drawing.Point(0, 2); $G.selo.BackColor = [DT]::Fundo
+    $G.topo = New-Lbl 'NOVO TESTE' 120 4 520 20 9 'Bold' ([DT]::Suave)
+    $G.selo.Add_Resize({ $script:G.topo.Left = $script:G.selo.Right + 10 })
+    $tl = New-Object Windows.Forms.FlowLayoutPanel; $tl.Location = New-Object Drawing.Point(0, 28); $tl.Size = New-Object Drawing.Size(700, 36); $tl.WrapContents = $false; $tl.BackColor = [DT]::Fundo; $tl.Anchor = 'Top,Left,Right'
+    $G.titulo = New-Lbl '' 0 0 10 30 15 'Regular' ([DT]::Texto) 'Segoe UI Semibold'; $G.titulo.AutoSize = $true; $G.titulo.Margin = 0
+    $G.sub = New-Lbl '' 0 0 10 24 9.5 'Regular' ([DT]::Suave) 'Consolas'; $G.sub.AutoSize = $true; $G.sub.Margin = New-Object Windows.Forms.Padding(10, 9, 0, 0)
+    $tl.Controls.Add($G.titulo); $tl.Controls.Add($G.sub)
+    $G.cabBotoes = New-Object Windows.Forms.FlowLayoutPanel; $G.cabBotoes.FlowDirection = 'RightToLeft'; $G.cabBotoes.Dock = 'Right'; $G.cabBotoes.Width = 470; $G.cabBotoes.BackColor = [DT]::Fundo; $G.cabBotoes.Padding = New-Object Windows.Forms.Padding(0, 12, 0, 0)
+    foreach ($n in 'b1', 'b2', 'b3') { $b = New-Object Botao; $b.Size = New-Object Drawing.Size(146, 40); $b.Margin = New-Object Windows.Forms.Padding(8, 0, 0, 0); $b.BackColor = [DT]::Fundo; $G[$n] = $b; $G.cabBotoes.Controls.Add($b) }
+    $cab.Controls.Add($G.cabBotoes); $cab.Controls.Add($G.selo); $cab.Controls.Add($G.topo); $cab.Controls.Add($tl)
+    $G.tl = $tl
+    $cab.Add_Resize({ $script:G.tl.Width = [Math]::Max(200, $this.Width - $script:G.cabBotoes.Width - 10) })
+    $main.Controls.Add($cab, 0, 0)
 
-    $atualizar = {
+    # medidores
+    $tm = New-Object Windows.Forms.TableLayoutPanel; $tm.Dock = 'Fill'; $tm.ColumnCount = 4; $tm.RowCount = 1; $tm.Margin = 0; $tm.BackColor = [DT]::Fundo
+    for ($i = 0; $i -lt 4; $i++) { [void]$tm.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent', 25))) }
+    $tit = @('Processador', 'Placa de vídeo', 'Memória', 'Fonte +12V')
+    $nomesM = @('mCpu', 'mGpu', 'mRam', 'm4')
+    for ($i = 0; $i -lt 4; $i++) {
+        $m = New-Object Medidor; $m.Titulo = $tit[$i]; $m.Dock = 'Fill'; $m.Margin = New-Object Windows.Forms.Padding(0, 4, $(if ($i -lt 3) { 12 } else { 0 }), 4)
+        $tm.Controls.Add($m, $i, 0); $G[$nomesM[$i]] = $m
+    }
+    $main.Controls.Add($tm, 0, 1)
+
+    # etapas
+    $G.etapas = New-Object Etapas; $G.etapas.Dock = 'Fill'; $G.etapas.Margin = New-Object Windows.Forms.Padding(0, 8, 0, 0)
+    $main.Controls.Add($G.etapas, 0, 2)
+
+    # corpo: configuração (antes) e monitor (durante/depois)
+    $corpo = New-Object Windows.Forms.Panel; $corpo.Dock = 'Fill'; $corpo.Margin = New-Object Windows.Forms.Padding(0, 6, 0, 0); $corpo.BackColor = [DT]::Fundo
+    $main.Controls.Add($corpo, 0, 3)
+
+    # -- monitor
+    $vMon = New-Object Windows.Forms.TableLayoutPanel; $vMon.Dock = 'Fill'; $vMon.ColumnCount = 2; $vMon.RowCount = 1; $vMon.BackColor = [DT]::Fundo; $vMon.Visible = $false
+    [void]$vMon.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent', 61)))
+    [void]$vMon.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent', 39)))
+    $esq = New-Object Windows.Forms.TableLayoutPanel; $esq.Dock = 'Fill'; $esq.ColumnCount = 1; $esq.RowCount = 2; $esq.Margin = New-Object Windows.Forms.Padding(0, 0, 12, 0); $esq.BackColor = [DT]::Fundo
+    [void]$esq.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent', 46)))
+    [void]$esq.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent', 54)))
+    $G.graf = New-Object Grafico; $G.graf.Titulo = 'Temperaturas · últimos 10 min'; $G.graf.Dock = 'Fill'; $G.graf.Margin = New-Object Windows.Forms.Padding(0, 0, 0, 12)
+    $esq.Controls.Add($G.graf, 0, 0)
+    $ca = New-Object Cartao; $ca.Dock = 'Fill'; $ca.Margin = 0; $ca.Titulo = 'Achados'; $ca.Padding = New-Object Windows.Forms.Padding(14, 38, 10, 10)
+    foreach ($n in 'achados', 'log') {
+        $rt = New-Object Windows.Forms.RichTextBox; $rt.Dock = 'Fill'; $rt.ReadOnly = $true; $rt.BorderStyle = 'None'; $rt.BackColor = [DT]::Cartao; $rt.ForeColor = [DT]::Texto; $rt.DetectUrls = $false; $rt.WordWrap = $true
+        $G[$n] = $rt; $ca.Controls.Add($rt)
+    }
+    $G.log.Visible = $false
+    $G.tabA = New-Object Botao; $G.tabA.Text = 'Achados'; $G.tabA.Estilo = 'Primario'; $G.tabA.Size = New-Object Drawing.Size(86, 26); $G.tabA.Font = New-Object Drawing.Font('Segoe UI', 8.5, [Drawing.FontStyle]::Bold); $G.tabA.BackColor = [DT]::Cartao
+    $G.tabL = New-Object Botao; $G.tabL.Text = 'Log'; $G.tabL.Size = New-Object Drawing.Size(60, 26); $G.tabL.Font = $G.tabA.Font; $G.tabL.BackColor = [DT]::Cartao
+    $G.tabA.Anchor = 'Top,Right'; $G.tabL.Anchor = 'Top,Right'
+    $ca.Controls.Add($G.tabA); $ca.Controls.Add($G.tabL)
+    $ca.Add_Resize({ $script:G.tabL.Location = New-Object Drawing.Point(($this.Width - 72), 7); $script:G.tabA.Location = New-Object Drawing.Point(($this.Width - 164), 7) })
+    $G.tabA.BringToFront(); $G.tabL.BringToFront()
+    $mostrar = { param($qual) $G = $script:G; $G.achados.Visible = ($qual -eq 'a'); $G.log.Visible = ($qual -eq 'l'); $G.tabA.Estilo = $(if ($qual -eq 'a') { 'Primario' } else { 'Normal' }); $G.tabL.Estilo = $(if ($qual -eq 'l') { 'Primario' } else { 'Normal' }); $G.tabA.Invalidate(); $G.tabL.Invalidate() }
+    $G.mostrarAba = $mostrar
+    $G.tabA.Add_Click({ & $script:G.mostrarAba 'a' })
+    $G.tabL.Add_Click({ & $script:G.mostrarAba 'l' })
+    $esq.Controls.Add($ca, 0, 1)
+    $vMon.Controls.Add($esq, 0, 0)
+    $G.sens = New-Object TabelaSensores; $G.sens.Dock = 'Fill'; $G.sens.Margin = 0
+    $vMon.Controls.Add($G.sens, 1, 0)
+    $corpo.Controls.Add($vMon); $G.vMon = $vMon
+
+    # -- configuração do teste
+    $vSet = New-Object Windows.Forms.TableLayoutPanel; $vSet.Dock = 'Fill'; $vSet.ColumnCount = 2; $vSet.RowCount = 1; $vSet.BackColor = [DT]::Fundo
+    [void]$vSet.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent', 50)))
+    [void]$vSet.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle('Percent', 50)))
+    $cM = New-Object Cartao; $cM.Dock = 'Fill'; $cM.Titulo = 'Tipo de teste'; $cM.Margin = New-Object Windows.Forms.Padding(0, 0, 12, 0); $cM.Padding = New-Object Windows.Forms.Padding(14, 36, 14, 10)
+    $fm = New-Object Windows.Forms.FlowLayoutPanel; $fm.Dock = 'Fill'; $fm.FlowDirection = 'TopDown'; $fm.WrapContents = $false; $fm.AutoScroll = $true; $fm.BackColor = [DT]::Cartao
+    $cM.Controls.Add($fm)
+    $G.modos = @()
+    $modos = @(@('Rapido', 'Rápido', '~10 min · triagem rápida'), @('Completo', 'Completo', '~35 min · recomendado para "desliga" e "trava"'), @('PlacaVideo', 'Só placa de vídeo', 'VRAM (PASS/FAIL), VRAM gradual ou estresse'), @('Vigia', 'Modo vigia', 'monitora por horas e pega travamento intermitente'), @('Diagnostico', 'Só diagnóstico', '~2 min · logs, SMART e inventário, sem estresse'), @('Personalizado', 'Personalizado', 'você escolhe os testes e o tempo'))
+    foreach ($md in $modos) {
+        $o = New-Object Opcao; $o.Text = $md[1]; $o.Descricao = $md[2]; $o.Tag = $md[0]; $o.Grupo = 'modo'; $o.Height = 44; $o.Margin = New-Object Windows.Forms.Padding(0, 0, 0, 6)
+        $o.Selecionado = ($md[0] -eq 'Completo')
+        $o.Add_Escolhido({ Update-GuiOpcoes })
+        $fm.Controls.Add($o); $G.modos += $o
+    }
+    $G.pGpu = New-Object Windows.Forms.FlowLayoutPanel; $G.pGpu.Height = 40; $G.pGpu.WrapContents = $false; $G.pGpu.BackColor = [DT]::Cartao; $G.pGpu.Margin = New-Object Windows.Forms.Padding(26, 0, 0, 6); $G.pGpu.Visible = $false
+    $G.subGpu = @()
+    foreach ($sg in @(@('Vram', 'Só VRAM'), @('Gradual', 'VRAM gradual'), @('Completo', 'Estresse + VRAM'))) {
+        $o = New-Object Opcao; $o.Text = $sg[1]; $o.Tag = $sg[0]; $o.Grupo = 'gpu'; $o.Height = 34; $o.Width = 150; $o.Margin = New-Object Windows.Forms.Padding(0, 0, 6, 0)
+        $o.Selecionado = ($sg[0] -eq 'Vram'); $o.Add_Escolhido({ Update-GuiOpcoes })
+        $G.pGpu.Controls.Add($o); $G.subGpu += $o
+    }
+    $fm.Controls.Add($G.pGpu)
+    $lin = New-Object Windows.Forms.Panel; $lin.Height = 36; $lin.BackColor = [DT]::Cartao; $lin.Margin = New-Object Windows.Forms.Padding(0, 4, 0, 0)
+    $lin.Controls.Add((New-Lbl 'Duração (min)' 2 8 110 22 9.5 'Regular' ([DT]::Suave)))
+    $G.nMin = New-Object Windows.Forms.NumericUpDown; $G.nMin.Location = New-Object Drawing.Point(112, 5); $G.nMin.Width = 80; $G.nMin.Minimum = 2; $G.nMin.Maximum = 1440; $G.nMin.Value = 35
+    $lin.Controls.Add((New-Lbl 'Logs (dias)' 222 8 80 22 9.5 'Regular' ([DT]::Suave)))
+    $G.nDias = New-Object Windows.Forms.NumericUpDown; $G.nDias.Location = New-Object Drawing.Point(302, 5); $G.nDias.Width = 64; $G.nDias.Minimum = 1; $G.nDias.Maximum = 365; $G.nDias.Value = $script:DiasLogs
+    foreach ($n in $G.nMin, $G.nDias) { $n.BackColor = [Drawing.Color]::FromArgb(28, 32, 41); $n.ForeColor = [DT]::Texto; $n.BorderStyle = 'FixedSingle'; $n.Font = New-Object Drawing.Font('Segoe UI', 10); $lin.Controls.Add($n) }
+    $fm.Controls.Add($lin)
+    $fm.Add_Resize({ foreach ($c in $this.Controls) { if ($c -is [Opcao] -or $c -is [Windows.Forms.Panel]) { $c.Width = $this.ClientSize.Width - $c.Margin.Left - 4 } } })
+    $vSet.Controls.Add($cM, 0, 0)
+
+    $cE = New-Object Cartao; $cE.Dock = 'Fill'; $cE.Titulo = 'Testes'; $cE.Margin = 0; $cE.Padding = New-Object Windows.Forms.Padding(14, 34, 14, 10)
+    $fe = New-Object Windows.Forms.FlowLayoutPanel; $fe.Dock = 'Fill'; $fe.FlowDirection = 'TopDown'; $fe.WrapContents = $false; $fe.AutoScroll = $true; $fe.BackColor = [DT]::Cartao
+    $cE.Controls.Add($fe)
+    $testes = @(@('ckRam', 'Memória RAM', ''), @('ckCpu', 'Processador (estresse)', ''), @('ckVram', 'Memória de vídeo (VRAM)', 'PASS/FAIL'), @('ckGpu', 'Placa de vídeo (estresse)', ''), @('ckDisco', 'SSD/HD (gravação e leitura)', ''))
+    foreach ($t in $testes) { $mk = New-Object Marca; $mk.Text = $t[1]; $mk.Descricao = $t[2]; $mk.Marcado = $true; $mk.Margin = New-Object Windows.Forms.Padding(0, 0, 0, 1); $G[$t[0]] = $mk; $fe.Controls.Add($mk) }
+    $hx = New-Object Windows.Forms.Panel; $hx.Height = 40; $hx.BackColor = [DT]::Cartao; $hx.Margin = New-Object Windows.Forms.Padding(0, 6, 0, 2)
+    $hx.Controls.Add((New-Lbl 'Extras' 0 12 80 22 9.5 'Bold' ([DT]::Suave)))
+    $bP = New-Object Botao; $bP.Text = 'Padrão'; $bP.Size = New-Object Drawing.Size(78, 28); $bP.Location = New-Object Drawing.Point(80, 6); $bP.Font = New-Object Drawing.Font('Segoe UI', 8.75, [Drawing.FontStyle]::Bold); $bP.BackColor = [DT]::Cartao
+    $bT = New-Object Botao; $bT.Text = 'Tudo'; $bT.Size = New-Object Drawing.Size(64, 28); $bT.Location = New-Object Drawing.Point(164, 6); $bT.Font = $bP.Font; $bT.BackColor = [DT]::Cartao
+    $hx.Controls.Add($bP); $hx.Controls.Add($bT)
+    $fe.Controls.Add($hx)
+    $G.extras = @{}
+    foreach ($k in $ExtrasInfo.Keys) {
+        $mk = New-Object Marca; $mk.Text = $ExtrasInfo[$k].Nome; $mk.Descricao = $ExtrasInfo[$k].Desc; $mk.Marcado = [bool]$script:Extras[$k]; $mk.Margin = New-Object Windows.Forms.Padding(0, 0, 0, 1)
+        if ($k -eq 'Bateria' -and -not $script:TemBateria) { $mk.Marcado = $false; $mk.Enabled = $false; $mk.Descricao = 'sem bateria neste PC' }
+        $mk.Add_Mudou({ Update-GuiOpcoes })
+        $G.extras[$k] = $mk; $fe.Controls.Add($mk)
+    }
+    foreach ($c in @($G.ckRam, $G.ckCpu, $G.ckVram, $G.ckGpu, $G.ckDisco)) { $c.Add_Mudou({ Update-GuiOpcoes }) }
+    $bP.Add_Click({ Set-ExtrasPadrao; foreach ($k in $script:G.extras.Keys) { if ($script:G.extras[$k].Enabled) { $script:G.extras[$k].Marcado = $script:Extras[$k] } } })
+    $bT.Add_Click({ Set-ExtrasTudo; foreach ($k in $script:G.extras.Keys) { if ($script:G.extras[$k].Enabled) { $script:G.extras[$k].Marcado = $true } } })
+    $fe.Add_Resize({ foreach ($c in $this.Controls) { $c.Width = $this.ClientSize.Width - 4 } })
+    $vSet.Controls.Add($cE, 1, 0)
+    $corpo.Controls.Add($vSet); $G.vSet = $vSet
+
+    $G.trocarVista = { param($mon) $script:G.vMon.Visible = $mon; $script:G.vSet.Visible = -not $mon }
+
+    # ---- ações ----
+    $G.acaoIniciar = {
         $G = $script:G
-        $pers = $G.rbP.Checked; $gpu = $G.rbV.Checked
-        $todos = @($G.ckRam, $G.ckCpu, $G.ckVram, $G.ckGpu, $G.ckDisco)
-        foreach ($c in $todos) { $c.Enabled = $pers }
-        $G.pV.Enabled = $gpu
-        $G.nMin.Enabled = $pers -or $gpu
-        if ($G.rbD.Checked) { foreach ($c in $todos) { $c.Checked = $false }; $G.nMin.Value = 5 }
-        elseif ($G.rbR.Checked) { foreach ($c in $todos) { $c.Checked = $true }; $G.ckVram.Checked = $false; $G.nMin.Value = 10 }
-        elseif ($G.rbC.Checked) { foreach ($c in $todos) { $c.Checked = $true }; $G.nMin.Value = 35 }
-        elseif ($gpu) {
-            foreach ($c in $G.ckRam, $G.ckCpu, $G.ckDisco) { $c.Checked = $false }
-            $G.ckVram.Checked = $true; $G.ckGpu.Checked = $G.rbVc.Checked
-            $G.nMin.Value = $(if ($G.rbVv.Checked) { 10 } else { 20 })
+        Read-SelecaoGui
+        & $G.trocarVista $true
+        & $G.mostrarAba 'a'
+        $G.achados.Clear(); $G.log.Clear(); $G.graf.Limpar(); $G.sens.Limpar(); $G.sens.Progresso = 0; $G.sens.Atualizar()
+        $G.topo.Text = ('{0} · {1}' -f (@{ Rapido = 'TESTE RÁPIDO'; Completo = 'TESTE COMPLETO'; PlacaVideo = 'PLACA DE VÍDEO'; Vigia = 'MODO VIGIA'; Diagnostico = 'SÓ DIAGNÓSTICO'; Personalizado = 'PERSONALIZADO' }[$script:Modo]), 'preparando')
+        Set-GuiCabecalho 'rodando'
+        foreach ($b in $G.menu.Values) { $b.Enabled = ($b.Tag -in 'mon', 'log') }
+        $script:Rodando = $true
+        try { Start-Diagnostico } catch { Add-GuiLog ("   " + $_.Exception.Message) 'Yellow' }
+        finally {
+            $script:Rodando = $false
+            foreach ($b in $G.menu.Values) { $b.Enabled = $true }
+            $G.sens.Progresso = 1; $G.sens.TextoProgresso = 'concluído'; $G.sens.Atualizar()
+            Set-GuiCabecalho 'fim'
+            if ($script:FecharAoTerminar) { $G.f.Close() }
         }
-        elseif ($G.nMin.Value -lt 15) { $G.nMin.Value = 45 }
     }
-    $G.atualizar = $atualizar
-    foreach ($rb in $G.rbR, $G.rbC, $G.rbP, $G.rbD, $G.rbV, $G.rbVv, $G.rbVc) { $rb.Add_CheckedChanged($atualizar) }
-    & $atualizar
-
-    $G.btnPular.Add_Click({ $script:PularSolicitado = $true; Add-GuiLog '   Pulando etapa...' 'Yellow' })
-    $G.btnParar.Add_Click({
-            $r = [Windows.Forms.MessageBox]::Show('Parar o teste agora? Um relatório parcial será gerado.', 'DiagPC', 'YesNo', 'Question')
-            if ($r -eq 'Yes') { $script:CancelarSolicitado = $true; $script:G.btnParar.Enabled = $false }
-        })
-    $G.btnRel.Add_Click({ if ($script:ArqHtml -and (Test-Path $script:ArqHtml)) { Start-Process $script:ArqHtml } })
-    $G.btnPasta.Add_Click({ $p = $(if ($script:PastaRel -and (Test-Path $script:PastaRel)) { $script:PastaRel } else { $RelRoot }); Start-Process explorer.exe $p })
-
-    $G.btnIni.Add_Click({
+    $G.b1.Add_Click({
             $G = $script:G
-            $script:Modo = $(if ($G.rbR.Checked) { 'Rapido' } elseif ($G.rbC.Checked) { 'Completo' } elseif ($G.rbP.Checked) { 'Personalizado' } elseif ($G.rbV.Checked) { 'PlacaVideo' } else { 'Diagnostico' })
-            $script:TesteGPU = $(if ($G.rbVv.Checked) { 'Vram' } else { 'Completo' })
-            $script:SemVRAM = -not $G.ckVram.Checked
-            $script:MinutosEscolhido = [int]$G.nMin.Value
-            $script:SemRAM = -not $G.ckRam.Checked; $script:SemCPU = -not $G.ckCpu.Checked
-            $script:SemGPU = -not $G.ckGpu.Checked; $script:SemDisco = -not $G.ckDisco.Checked
-            $script:DiasLogs = [int]$G.nDias.Value
-            $script:NaoAbrir = $true
-            foreach ($c in $G.rbR, $G.rbC, $G.rbP, $G.rbD, $G.rbV, $G.pV, $G.ckRam, $G.ckCpu, $G.ckVram, $G.ckGpu, $G.ckDisco, $G.nMin, $G.nDias, $G.btnIni, $G.btnRel) { $c.Enabled = $false }
-            $G.btnPular.Enabled = $true; $G.btnParar.Enabled = $true
-            $G.log.Clear(); $G.prog.Value = 0
-            $script:Rodando = $true
-            try { Start-Diagnostico }
-            catch { Add-GuiLog ("   " + $_.Exception.Message) 'Yellow' }
-            finally {
-                $script:Rodando = $false
-                $G.btnPular.Enabled = $false; $G.btnParar.Enabled = $false
-                foreach ($c in $G.rbR, $G.rbC, $G.rbP, $G.rbD, $G.rbV, $G.nDias, $G.btnIni) { $c.Enabled = $true }
-                & $G.atualizar
-                $G.btnIni.Text = 'NOVO TESTE'
-                $G.prog.Value = 100
-                if ($script:ArqHtml -and (Test-Path $script:ArqHtml)) {
-                    $G.btnRel.Enabled = $true
-                    $G.etapa.Text = 'Concluído - ' + $script:Veredito
-                    $G.etapa.ForeColor = Get-CorGui $(switch ($script:VereditoCls) { 'crit' { 'Red' } 'aten' { 'Yellow' } default { 'Green' } })
-                    $G.resta.Text = $(if ($script:VramResultado) { "Memória de vídeo: $($script:VramResultado.Resultado)    |    " } else { '' }) + $script:ArqHtml
-                    Start-Process $script:ArqHtml
-                }
-                if ($script:FecharAoTerminar) { $script:G.f.Close() }
+            switch ($G.b1.Text) {
+                'INICIAR TESTE' { & $G.acaoIniciar }
+                'Parar' { if ("$([Windows.Forms.MessageBox]::Show('Parar o teste agora? Um relatório parcial será gerado.', 'DiagPC', 'YesNo', 'Question'))" -eq 'Yes') { $script:CancelarSolicitado = $true; $G.b1.Enabled = $false } }
+                'Abrir relatório' { if ($script:ArqHtml -and (Test-Path $script:ArqHtml)) { Start-Process $script:ArqHtml } }
             }
         })
+    $G.b2.Add_Click({
+            $G = $script:G
+            if ($G.b2.Text -eq 'Pular etapa') { $script:PularSolicitado = $true; Add-GuiLog 'Pulando etapa...' 'Yellow' }
+            elseif ($G.b2.Text -eq 'Laudo PDF') { Show-LaudoDialog }
+        })
+    $G.b3.Add_Click({ & $script:G.trocarVista $false; Set-GuiCabecalho 'pronto'; Update-GuiOpcoes })
+    $G.menu['mon'].Add_Click({ if (-not $script:Rodando -and -not $script:ArqHtml) { & $script:G.trocarVista $false } else { & $script:G.trocarVista $true; & $script:G.mostrarAba 'a' } })
+    $G.menu['log'].Add_Click({ & $script:G.trocarVista $true; & $script:G.mostrarAba 'l' })
+    $G.menu['res'].Add_Click({ if ($script:ArqHtml -and (Test-Path $script:ArqHtml)) { Start-Process $script:ArqHtml } else { Start-Process explorer.exe $RelRoot } })
+    $G.menu['ad'].Add_Click({ if ($script:ArqHtml -and (Test-Path $script:ArqHtml)) { Start-Process $script:ArqHtml } else { [Windows.Forms.MessageBox]::Show('A comparação aparece no relatório a partir do segundo teste do mesmo PC (extra "Antes e depois").', 'DiagPC') | Out-Null } })
+    $G.menu['laudo'].Add_Click({ Show-LaudoDialog })
+    $G.menu['cfg'].Add_Click({ Show-ConfigDialog })
+    foreach ($b in $G.menu['mon'], $G.menu['log']) { $b.Add_Click({ foreach ($o in $script:G.menu.Values) { $o.Selecionado = ($o -eq $this); $o.Invalidate() } }) }
 
     $f.Add_FormClosing({
             param($s, $e)
             if ($script:Rodando) {
                 $r = [Windows.Forms.MessageBox]::Show('Um teste está em andamento. Parar e fechar? Um relatório parcial será gerado.', 'DiagPC', 'YesNo', 'Warning')
-                if ($r -eq 'Yes') { $script:CancelarSolicitado = $true; $script:FecharAoTerminar = $true }
+                if ("$r" -eq 'Yes') { $script:CancelarSolicitado = $true; $script:FecharAoTerminar = $true }
                 $e.Cancel = $true
             }
         })
 
+    $G.mCpu.Definir('--', 0, [DT]::Apagado, [DT]::Apagado, 'aguardando teste', '')
+    $G.mGpu.Definir('--', 0, [DT]::Apagado, [DT]::Apagado, '', '')
+    $G.mRam.Definir('--', 0, [DT]::Apagado, [DT]::Apagado, "$($script:RamTotalGB) GB", '')
+    $G.m4.Definir('--', 0, [DT]::Apagado, [DT]::Apagado, '', '')
+    Set-GuiCabecalho 'pronto'
+    & $G.trocarVista $false
+    Update-GuiOpcoes
     Add-GuiLog "DiagPC versão $VersaoDiag - feito por Danilo Américo" 'Cyan' -Negrito
-    Add-GuiLog 'Escolha o modo e clique em INICIAR TESTE.' 'Gray'
     [DiagSys]::OcultarConsole()
     [void]$f.ShowDialog()
 }
@@ -2766,6 +4245,8 @@ function Show-Gui {
 # ---------------------------------------------------------------------------
 #  Início
 # ---------------------------------------------------------------------------
+$script:TemBateria = [bool](Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue)
+Set-ExtrasDeParametro
 if ($Console -or $Modo) {
     [DiagSys]::DesativarQuickEdit()
     Show-Banner

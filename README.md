@@ -18,9 +18,10 @@ irm https://raw.githubusercontent.com/theamerico-hub/Diagpc/main/iniciar.ps1 | i
 O comando baixa o DiagPC para `C:\DiagPC`, mostra a versão carregada e abre a interface gráfica como
 administrador. Os relatórios ficam em `C:\DiagPC\Relatorios`.
 
-A interface mostra as leituras de CPU, GPU e memória ao vivo, a etapa atual com o tempo restante e o log dos
-resultados, com botões para pular etapa, parar e abrir o relatório. Para usar no console (texto), rode
-`DiagPC.ps1 -Console`.
+A janela mostra medidores ao vivo (CPU, GPU, memória, fonte +12V ou bateria), a barra de etapas, o gráfico de
+temperaturas, a tabela de sensores (tensões, ventoinhas, PCIe, latência) e os achados/log. Antes de começar você
+escolhe o tipo de teste e os extras (**Padrão** = como nas versões anteriores, **Tudo** = todos os extras).
+Para usar no console (texto): `DiagPC.ps1 -Console`.
 
 Para usar no pendrive, baixe o repositório (Code > Download ZIP) e clique duas vezes em `Iniciar-DiagPC.bat`.
 
@@ -33,7 +34,9 @@ Para usar no pendrive, baixe o repositório (Code > Download ZIP) e clique duas 
 | Personalizado | você escolhe | testes longos ou só alguns testes |
 | Só diagnóstico | ~2 min | logs, SMART e inventário, sem estresse |
 | Só placa de vídeo – VRAM | ~10 min | teste da memória de vídeo com resultado PASS/FAIL |
+| Só placa de vídeo – VRAM gradual | ~8 min | enche a VRAM aos poucos e registra onde a placa trava |
 | Só placa de vídeo – Completo | ~20 min | VRAM + estresse da GPU |
+| Modo vigia | horas | só monitora (sem estresse) e registra o que acontecia quando o PC travou |
 
 Na interface: botões **Pular etapa** e **Parar** (gera relatório parcial). No console: tecla **P** pula a etapa e **Ctrl+C** interrompe.
 
@@ -54,6 +57,22 @@ Na interface: botões **Pular etapa** e **Parar** (gera relatório parcial). No 
 
 **Se o PC desligar no meio do teste**, ligue e rode o DiagPC de novo: ele mostra em qual etapa e com
 qual temperatura o PC desligou (ajuda a separar superaquecimento de problema de fonte).
+
+## Extras (opcionais)
+
+| Extra | O que faz |
+|---|---|
+| Tensões e ventoinhas | +12V/+5V/+3,3V e Vcore pela placa-mãe (padrão ATX ±5%, queda sob carga) e RPM de cada ventoinha (parada, não acelera) |
+| CPU pesado (AVX2) | troca o estresse da CPU por um programa nativo com AVX2/FMA que esquenta como o Prime95 e confere os cálculos |
+| Latência (travadinhas) | 40 s medindo picos de latência e % de DPC/interrupções (áudio estalando, travadinhas) |
+| PCIe, XMP e overclock | largura/geração do link PCIe da GPU e do NVMe, XMP ativo, BCLK alterado, programas de overclock abertos |
+| SSD 4K aleatório | leitura e escrita 4K fila 1 (estilo CrystalDiskMark) com latência de pico |
+| RAM completa no boot | no fim agenda o Diagnóstico de Memória do Windows (100% da RAM) e reinicia; na próxima execução mostra PASS/FAIL |
+| Bateria real | 10 min na bateria medindo consumo, quedas bruscas e autonomia estimada |
+| Antes e depois | compara com o último teste do mesmo PC (temperaturas, velocidades, problemas) |
+
+**Laudo PDF:** depois do teste, o botão *Laudo PDF* gera um laudo para o cliente (dados da sua empresa e
+logotipo em *Configurações*; cliente, OS e observações na hora).
 
 ## Teste de VRAM (PASS/FAIL)
 
@@ -90,6 +109,7 @@ Erros de CRC (cabo SATA) são avisados à parte e não reduzem a saúde.
   Windows Defender bloqueia; se um DiagPC antigo deixou o WinRing0 no PC, ele é removido automaticamente.
 - [memtest_vulkan](https://github.com/GpuZelenograd/memtest_vulkan) v0.5.0 – `ferramentas/memtest_vulkan.exe`
   (licença zlib, © GpuZelenograd).
+- `ferramentas/avx_stress.exe`: estresse AVX2 próprio do DiagPC (código em `fonte/avx_stress.c`).
 - [smartmontools](https://www.smartmontools.org/) 7.4 – `ferramentas/smartctl.exe` (GPL-2.0, licença em
   `ferramentas/smartmontools-COPYING.txt`; código-fonte em https://github.com/smartmontools/smartmontools).
 

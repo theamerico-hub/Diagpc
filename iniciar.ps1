@@ -23,6 +23,8 @@
         Write-Host "  Falha no download: $($_.Exception.Message)" -ForegroundColor Red
         return
     }
+    $avx = Join-Path $tools 'avx_stress.exe'
+    try { Invoke-WebRequest "$raw/ferramentas/avx_stress.exe$nc" -OutFile $avx -UseBasicParsing -ErrorAction Stop } catch {}
     $mv = Join-Path $tools 'memtest_vulkan.exe'
     if (-not (Test-Path $mv)) {
         try { Invoke-WebRequest "$raw/ferramentas/memtest_vulkan.exe" -OutFile $mv -UseBasicParsing -ErrorAction Stop }
