@@ -83,8 +83,11 @@ Erros de CRC (cabo SATA) são avisados à parte e não reduzem a saúde.
 
 ## Componentes de terceiros
 
-- [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) v0.9.4 (MPL-2.0),
+- [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) v0.9.6 (MPL-2.0),
   baixado do GitHub oficial na primeira execução, para ler as temperaturas.
+- [PawnIO](https://github.com/namazso/PawnIO.Setup) 2.1.0: driver assinado que o LibreHardwareMonitor usa para ler
+  CPU e placa-mãe. O DiagPC pergunta antes de instalar e remove no fim do teste. Substitui o antigo WinRing0, que o
+  Windows Defender bloqueia; se um DiagPC antigo deixou o WinRing0 no PC, ele é removido automaticamente.
 - [memtest_vulkan](https://github.com/GpuZelenograd/memtest_vulkan) v0.5.0 – `ferramentas/memtest_vulkan.exe`
   (licença zlib, © GpuZelenograd).
 - [smartmontools](https://www.smartmontools.org/) 7.4 – `ferramentas/smartctl.exe` (GPL-2.0, licença em
@@ -95,5 +98,4 @@ Erros de CRC (cabo SATA) são avisados à parte e não reduzem a saúde.
 - O teste de RAM cobre a memória livre do Windows, não 100% dos endereços. Para confirmar um pente com
   defeito, use o MemTest86.
 - O estresse de CPU esquenta menos que o Prime95 com AVX.
-- O Windows Defender às vezes bloqueia o driver do LibreHardwareMonitor. Nesse caso a temperatura da CPU
-  pode não aparecer; o resto funciona.
+- Sem o driver PawnIO (se você recusar a instalação), a temperatura da CPU pode não aparecer; o resto funciona.

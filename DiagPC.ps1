@@ -46,7 +46,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
-$VersaoDiag = '1.6'
+$VersaoDiag = '1.7'
 
 # ---------------------------------------------------------------------------
 #  Administrador
@@ -89,7 +89,9 @@ $script:ParamsOriginais = @{} + $PSBoundParameters
 $script:Gui = $false
 
 $RepoRaw = 'https://raw.githubusercontent.com/theamerico-hub/Diagpc/main'
-$LhmUrl = 'https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.4/LibreHardwareMonitor-net472.zip'
+$LhmVersao = '0.9.6'
+$LhmUrl = 'https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.6/LibreHardwareMonitor.zip'
+$PawnUrl = 'https://github.com/namazso/PawnIO.Setup/releases/download/2.1.0/PawnIO_setup.exe'
 
 # Limites de temperatura (°C)
 $LIM = @{
@@ -125,6 +127,21 @@ public static class DiagSys {
     [DllImport("kernel32.dll")] private static extern IntPtr GetConsoleWindow();
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     public static void OcultarConsole() { try { IntPtr h = GetConsoleWindow(); if (h != IntPtr.Zero) ShowWindow(h, 0); } catch { } }
+    private static string _dirDll;
+    private static bool _resolver;
+    public static void ResolverDe(string dir) {
+        _dirDll = dir;
+        if (_resolver) return;
+        _resolver = true;
+        AppDomain.CurrentDomain.AssemblyResolve += (s, e) => {
+            try {
+                string n = new System.Reflection.AssemblyName(e.Name).Name;
+                string p = Path.Combine(_dirDll, n + ".dll");
+                if (File.Exists(p)) return System.Reflection.Assembly.LoadFrom(p);
+            } catch { }
+            return null;
+        };
+    }
     public static void DesativarQuickEdit() {
         try {
             IntPtr h = GetStdHandle(-10);
@@ -774,26 +791,100 @@ function Test-ExecucaoAnterior {
 # ---------------------------------------------------------------------------
 #  Sensores
 # ---------------------------------------------------------------------------
+function Remove-WinRing0 {
+    # remove o driver WinRing0 deixado pelo LibreHardwareMonitor antigo (0.9.4), que o Defender marca como vulnerável
+    try {
+        $drv = @(Get-CimInstance Win32_SystemDriver -ErrorAction Stop | Where-Object {
+                $_.Name -match 'WinRing0' -or "$($_.PathName)" -match 'WinRing0' -or ($_.Name -like 'R0*' -and $_.DisplayName -eq $_.Name -and "$($_.PathName)" -match '\.sys') })
+        foreach ($d in $drv) {
+            & sc.exe stop $d.Name 2>&1 | Out-Null
+            & sc.exe delete $d.Name 2>&1 | Out-Null
+            $p = "$($d.PathName)" -replace '^\\\?\?\\', ''
+            if ($p -and (Test-Path $p)) { Remove-Item $p -Force -ErrorAction SilentlyContinue }
+            Write-Host "   Driver antigo WinRing0 removido ($($d.Name))." -ForegroundColor Gray
+        }
+    } catch {}
+    foreach ($f in 'LibreHardwareMonitorLib.dll', 'HidSharp.dll', 'Aga.Controls.dll', 'OxyPlot.dll', 'OxyPlot.WindowsForms.dll', 'Microsoft.Win32.TaskScheduler.dll', 'Newtonsoft.Json.dll', 'System.CodeDom.dll') {
+        Remove-Item (Join-Path $ToolsDir $f) -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Get-PawnIOUninstall {
+    foreach ($raiz in 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall') {
+        $k = Get-ChildItem $raiz -ErrorAction SilentlyContinue | ForEach-Object { Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue } | Where-Object { "$($_.DisplayName)" -like 'PawnIO*' } | Select-Object -First 1
+        if ($k) { return $k }
+    }
+    return $null
+}
+
+function Test-PawnIO { return [bool]((Get-PawnIOUninstall) -or (Get-Service -Name 'PawnIO' -ErrorAction SilentlyContinue)) }
+
+function Install-PawnIO {
+    try {
+        Write-Host '   Instalando o driver PawnIO...' -ForegroundColor Gray
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $exe = Join-Path $env:TEMP 'PawnIO_setup.exe'
+        Invoke-WebRequest -Uri $PawnUrl -OutFile $exe -UseBasicParsing -TimeoutSec 90 -ErrorAction Stop
+        Unblock-File $exe -ErrorAction SilentlyContinue
+        $p = Start-Process -FilePath $exe -ArgumentList '-install', '-silent' -Wait -PassThru -WindowStyle Hidden
+        Start-Sleep -Milliseconds 800
+        if (Test-PawnIO) { $script:PawnInstalado = $true; Write-Host '   PawnIO instalado.' -ForegroundColor Green; return $true }
+        $script:LHMErro = "instalação do PawnIO falhou (código $($p.ExitCode))"
+    } catch { $script:LHMErro = "PawnIO: $($_.Exception.Message)" }
+    return $false
+}
+
+function Uninstall-PawnIO {
+    $k = Get-PawnIOUninstall
+    if (-not $k) { return }
+    $cmd = "$($k.QuietUninstallString)"
+    if (-not $cmd) { $cmd = "$($k.UninstallString) -uninstall -silent" }
+    try { & cmd.exe /c $cmd 2>&1 | Out-Null; Write-Host '   Driver PawnIO removido.' -ForegroundColor Gray } catch {}
+}
+
+function Confirm-PawnIO {
+    $msg = 'Para ler temperatura, clock e consumo do processador (e tensões/ventoinhas da placa-mãe) o DiagPC precisa do driver PawnIO: assinado, de código aberto, o mesmo usado pelo LibreHardwareMonitor e FanControl. Ele substitui o WinRing0, que o Windows Defender bloqueia.' + "`n`n" + 'Instalar agora? Ele é removido automaticamente quando o teste terminar.'
+    if ($script:Gui) {
+        $r = [Windows.Forms.MessageBox]::Show($msg, 'DiagPC - sensores do processador', 'YesNo', 'Question')
+        return ("$r" -eq 'Yes')
+    }
+    Write-Host ''
+    Write-Host ('   ' + ($msg -replace "`n`n", "`n   ")) -ForegroundColor White
+    return (Read-SimNao 'Instalar o PawnIO?')
+}
+
 function Initialize-Sensores {
     Write-Etapa 'Inicializando sensores de temperatura'
-    $dll = Join-Path $ToolsDir 'LibreHardwareMonitorLib.dll'
-    if (-not (Test-Path $dll)) {
+    Remove-WinRing0
+    $lhmDir = Join-Path $ToolsDir 'lhm'
+    $dll = Join-Path $lhmDir 'LibreHardwareMonitorLib.dll'
+    $marca = Join-Path $lhmDir 'versao.txt'
+    $okVersao = (Test-Path $dll) -and (Test-Path $marca) -and ((Get-Content $marca -Raw -ErrorAction SilentlyContinue) -match [regex]::Escape($LhmVersao))
+    if (-not $okVersao) {
         try {
-            Write-Host '   Baixando LibreHardwareMonitor (leitura de sensores)...' -ForegroundColor Gray
+            Write-Host "   Baixando LibreHardwareMonitor $LhmVersao (leitura de sensores)..." -ForegroundColor Gray
             [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
             $zip = Join-Path $env:TEMP 'diagpc_lhm.zip'
             $tmp = Join-Path $env:TEMP 'diagpc_lhm'
-            Invoke-WebRequest -Uri $LhmUrl -OutFile $zip -UseBasicParsing -TimeoutSec 90 -ErrorAction Stop
+            Invoke-WebRequest -Uri $LhmUrl -OutFile $zip -UseBasicParsing -TimeoutSec 120 -ErrorAction Stop
             if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
             Expand-Archive -Path $zip -DestinationPath $tmp -Force
-            Get-ChildItem $tmp -Recurse -Filter *.dll | Copy-Item -Destination $ToolsDir -Force
+            if (Test-Path $lhmDir) { Remove-Item $lhmDir -Recurse -Force -ErrorAction SilentlyContinue }
+            New-Item -ItemType Directory -Path $lhmDir -Force | Out-Null
+            Get-ChildItem $tmp -Filter *.dll | Copy-Item -Destination $lhmDir -Force
+            Set-Content -Path $marca -Value $LhmVersao
         } catch {
             $script:LHMErro = "Download falhou: $($_.Exception.Message)"
         }
     }
+    if ((Test-Path $dll) -and -not (Test-PawnIO)) {
+        if (Confirm-PawnIO) { [void](Install-PawnIO) }
+        else { $script:LHMErro = 'driver PawnIO não instalado (temperatura da CPU indisponível)' }
+    }
     if (Test-Path $dll) {
         try {
-            Get-ChildItem $ToolsDir -Filter *.dll | Unblock-File -ErrorAction SilentlyContinue
+            Get-ChildItem $lhmDir -Filter *.dll | Unblock-File -ErrorAction SilentlyContinue
+            [DiagSys]::ResolverDe($lhmDir)
             if (-not ('LibreHardwareMonitor.Hardware.Computer' -as [type])) { Add-Type -Path $dll -ErrorAction Stop }
             $c = New-Object LibreHardwareMonitor.Hardware.Computer
             $c.IsCpuEnabled = $true
@@ -803,7 +894,7 @@ function Initialize-Sensores {
             $c.IsStorageEnabled = $true
             $c.Open()
             $script:LHM = $c
-            Write-Host '   LibreHardwareMonitor carregado.' -ForegroundColor Green
+            Write-Host "   LibreHardwareMonitor $LhmVersao carregado$(if (Test-PawnIO) { ' (driver PawnIO)' } else { ' (sem PawnIO: CPU e placa-mãe sem sensores)' })." -ForegroundColor Green
         } catch {
             $script:LHMErro = "Falha ao carregar: $($_.Exception.Message)"
         }
@@ -2221,7 +2312,7 @@ function Start-Diagnostico {
             elseif ($st.CpuTempMed -ge $LIM.CpuRepousoAtencao) { $script:Flags.CpuMorno = $true; Add-Achado ATENCAO 'Temperatura' ('Processador quente em repouso: {0:N0} °C' -f $st.CpuTempMed) 'O normal em repouso é 30-55 °C (notebooks até ~60 °C).' }
             else { Add-Achado OK 'Temperatura' ('Processador em repouso: {0:N0} °C' -f $st.CpuTempMed) $(if ($script:FonteTempCpu -like '*ACPI*') { 'Leitura pela zona térmica ACPI (aproximada).' } else { '' }) }
         } else {
-            $motivoT = $(if ($script:LHM) { 'O LibreHardwareMonitor carregou, mas o driver de leitura da CPU (WinRing0) provavelmente foi bloqueado pelo Windows (lista de drivers vulneráveis / Integridade de Memória) ou pelo antivírus. GPU e discos continuam sendo lidos.' } else { "Sensor indisponível ($($script:LHMErro))." })
+            $motivoT = $(if ($script:LHM -and -not (Test-PawnIO)) { 'O driver PawnIO não foi instalado, então o processador não pôde ser lido. GPU e discos continuam sendo lidos.' } elseif ($script:LHM) { 'O LibreHardwareMonitor carregou com o PawnIO, mas este processador não informou temperatura (modelo não suportado pela versão atual).' } else { "Sensor indisponível ($($script:LHMErro))." })
             Add-Achado INFO 'Temperatura' 'Não foi possível ler a temperatura do processador' $motivoT
         }
         if ($null -ne $st.GpuTempMed -and $st.GpuTempMed -ge 70) { Add-Achado ATENCAO 'Temperatura' ('Placa de vídeo quente em repouso: {0:N0} °C' -f $st.GpuTempMed) 'Ventoinhas da placa podem estar paradas/sujas.' }
@@ -2401,7 +2492,8 @@ function Start-Diagnostico {
         try { Stop-GpuStress } catch {}
         try { Stop-MemtestVulkan } catch {}
         try { [DiagSys]::ManterAcordado($false) } catch {}
-        try { if ($script:LHM) { $script:LHM.Close() } } catch {}
+        try { if ($script:LHM) { $script:LHM.Close(); $script:LHM = $null } } catch {}
+        if ($script:PawnInstalado) { try { Uninstall-PawnIO } catch {}; $script:PawnInstalado = $false }
         if (-not $script:Concluido) { Add-Achado INFO 'Execução' $(if ($script:CancelarSolicitado) { 'Teste interrompido pelo usuário - relatório parcial' } else { 'Teste interrompido antes do fim - relatório parcial' }) '' }
         try { Get-Conclusoes; New-Relatorio } catch { Write-Host "Erro ao gerar relatório: $($_.Exception.Message)" -ForegroundColor Red }
         Save-Estado $(if ($script:Concluido) { 'Concluido' } else { 'Interrompido' })
