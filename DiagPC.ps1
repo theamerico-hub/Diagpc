@@ -47,7 +47,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
-$VersaoDiag = '2.0'
+$VersaoDiag = '2.0.1'
 
 # ---------------------------------------------------------------------------
 #  Administrador
@@ -2343,7 +2343,7 @@ function Read-MenuConsole {
         $o = Read-Host '   Opção [1]'
         switch ($o) {
             '2' { Set-ExtrasTudo }
-            '3' { foreach ($k in $ExtrasInfo.Keys) { $script:Extras[$k] = Read-SimNao ("{0} ({1})?" -f $ExtrasInfo[$k].Nome, $ExtrasInfo[$k].Desc) $script:Extras[$k] } }
+            '3' { foreach ($k in $ExtrasInfo.Keys) { $script:ExtrasSel[$k] = Read-SimNao ("{0} ({1})?" -f $ExtrasInfo[$k].Nome, $ExtrasInfo[$k].Desc) $script:ExtrasSel[$k] } }
             default { Set-ExtrasPadrao }
         }
     }
@@ -2355,7 +2355,7 @@ function Set-ExtrasDeParametro {
     foreach ($x in $script:ParamsOriginais['Extras']) {
         if ($x -match '^(Tudo|Todos|All)$') { Set-ExtrasTudo }
         elseif ($x -match '^(Padrao|Padrão|Nenhum)$') { Set-ExtrasPadrao }
-        else { foreach ($k in $ExtrasInfo.Keys) { if ($k -like $x) { $script:Extras[$k] = $true } } }
+        else { foreach ($k in $ExtrasInfo.Keys) { if ($k -like $x) { $script:ExtrasSel[$k] = $true } } }
     }
 }
 
@@ -2399,7 +2399,7 @@ function Initialize-Plano {
     $planos = @()
     if (-not $script:SemDisco) { $planos += "SSD/HD ($($script:tamDiscoMB) MB)" }
     foreach ($k in $script:tempos.Keys) { $planos += '{0} {1}' -f @{ RAM = 'RAM'; CPU = 'CPU'; VRAM = 'VRAM'; GPU = 'GPU'; Combo = 'CPU+GPU'; Vigia = 'Vigia' }[$k], (Format-Duracao $script:tempos[$k]) }
-    $ex = @($ExtrasInfo.Keys | Where-Object { $script:Extras[$_] } | ForEach-Object { $ExtrasInfo[$_].Nome })
+    $ex = @($ExtrasInfo.Keys | Where-Object { $script:ExtrasSel[$_] } | ForEach-Object { $ExtrasInfo[$_].Nome })
     Write-Host ''
     Write-Host "   Modo: $($script:Modo)$(if ($script:Modo -eq 'PlacaVideo') { " ($($script:TesteGPU))" })  |  Testes: $(if ($planos) { $planos -join ', ' } else { 'nenhum estresse' })" -ForegroundColor White
     Write-Host "   Extras: $(if ($ex.Count) { $ex -join ', ' } else { 'nenhum' })" -ForegroundColor White
@@ -2730,10 +2730,10 @@ $ExtrasInfo = [ordered]@{
     Bateria     = @{ Nome = 'Bateria real (notebook)'; Desc = 'descarga de 10 min' }
     AntesDepois = @{ Nome = 'Antes e depois'; Desc = 'compara com o último teste' }
 }
-$script:Extras = @{}
-function Set-ExtrasPadrao { foreach ($k in $ExtrasInfo.Keys) { $script:Extras[$k] = ($k -eq 'AntesDepois') } }
-function Set-ExtrasTudo { foreach ($k in $ExtrasInfo.Keys) { $script:Extras[$k] = $true } }
-function Test-Extra([string]$k) { return [bool]$script:Extras[$k] }
+$script:ExtrasSel = @{}
+function Set-ExtrasPadrao { foreach ($k in $ExtrasInfo.Keys) { $script:ExtrasSel[$k] = ($k -eq 'AntesDepois') } }
+function Set-ExtrasTudo { foreach ($k in $ExtrasInfo.Keys) { $script:ExtrasSel[$k] = $true } }
+function Test-Extra([string]$k) { return [bool]$script:ExtrasSel[$k] }
 Set-ExtrasPadrao
 
 function Get-Ferramenta([string]$nome) {
@@ -3946,7 +3946,7 @@ function Read-SelecaoGui {
     $script:MinutosEscolhido = [int]$G.nMin.Value
     $script:SemRAM = -not $G.ckRam.Marcado; $script:SemCPU = -not $G.ckCpu.Marcado; $script:SemVRAM = -not $G.ckVram.Marcado
     $script:SemGPU = -not $G.ckGpu.Marcado; $script:SemDisco = -not $G.ckDisco.Marcado
-    foreach ($k in $ExtrasInfo.Keys) { $script:Extras[$k] = $G.extras[$k].Marcado }
+    foreach ($k in $ExtrasInfo.Keys) { $script:ExtrasSel[$k] = $G.extras[$k].Marcado }
     $script:DiasLogs = [int]$G.nDias.Value
 }
 
@@ -4165,13 +4165,13 @@ function Show-Gui {
     $fe.Controls.Add($hx)
     $G.extras = @{}
     foreach ($k in $ExtrasInfo.Keys) {
-        $mk = New-Object Marca; $mk.Text = $ExtrasInfo[$k].Nome; $mk.Descricao = $ExtrasInfo[$k].Desc; $mk.Marcado = [bool]$script:Extras[$k]; $mk.Margin = New-Object Windows.Forms.Padding(0, 0, 0, 1)
+        $mk = New-Object Marca; $mk.Text = $ExtrasInfo[$k].Nome; $mk.Descricao = $ExtrasInfo[$k].Desc; $mk.Marcado = [bool]$script:ExtrasSel[$k]; $mk.Margin = New-Object Windows.Forms.Padding(0, 0, 0, 1)
         if ($k -eq 'Bateria' -and -not $script:TemBateria) { $mk.Marcado = $false; $mk.Enabled = $false; $mk.Descricao = 'sem bateria neste PC' }
         $mk.Add_Mudou({ Update-GuiOpcoes })
         $G.extras[$k] = $mk; $fe.Controls.Add($mk)
     }
     foreach ($c in @($G.ckRam, $G.ckCpu, $G.ckVram, $G.ckGpu, $G.ckDisco)) { $c.Add_Mudou({ Update-GuiOpcoes }) }
-    $bP.Add_Click({ Set-ExtrasPadrao; foreach ($k in $script:G.extras.Keys) { if ($script:G.extras[$k].Enabled) { $script:G.extras[$k].Marcado = $script:Extras[$k] } } })
+    $bP.Add_Click({ Set-ExtrasPadrao; foreach ($k in $script:G.extras.Keys) { if ($script:G.extras[$k].Enabled) { $script:G.extras[$k].Marcado = $script:ExtrasSel[$k] } } })
     $bT.Add_Click({ Set-ExtrasTudo; foreach ($k in $script:G.extras.Keys) { if ($script:G.extras[$k].Enabled) { $script:G.extras[$k].Marcado = $true } } })
     $fe.Add_Resize({ foreach ($c in $this.Controls) { $c.Width = $this.ClientSize.Width - 4 } })
     $vSet.Controls.Add($cE, 1, 0)
