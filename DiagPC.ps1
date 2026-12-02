@@ -46,7 +46,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
-$VersaoDiag = '1.5'
+$VersaoDiag = '1.6'
 
 # ---------------------------------------------------------------------------
 #  Administrador
@@ -720,6 +720,7 @@ function Save-Estado([string]$status) {
         CpuTemp = $(if ($u) { $u.CpuTemp }); GpuTemp = $(if ($u) { $u.GpuTemp })
         CpuLoad = $(if ($u) { $u.CpuLoad }); GpuLoad = $(if ($u) { $u.GpuLoad })
         CpuTempMax = $script:MaxCpu; GpuTempMax = $script:MaxGpu
+        Detalhe = "$($script:UltimoStatus)"
     }
     try { ($o | ConvertTo-Json) | Set-Content -Path $ArqEstado -Encoding UTF8 -ErrorAction Stop } catch {}
 }
@@ -741,9 +742,9 @@ function Test-ExecucaoAnterior {
     Write-Etapa 'Execução anterior não terminou'
     $ultima = [datetime]::ParseExact($e.UltimaAtualizacao, 'yyyy-MM-ddTHH:mm:ss', $Cult)
     $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
-    $leit = 'Últimas leituras antes de parar: CPU {0} ({1}), GPU {2} ({3}). Máximas da sessão: CPU {4}, GPU {5}. Dados da sessão: {6}' -f `
+    $leit = 'Últimas leituras antes de parar: CPU {0} ({1}), GPU {2} ({3}). Máximas da sessão: CPU {4}, GPU {5}.{7} Dados da sessão: {6}' -f `
         (Fmt $e.CpuTemp '°C'), (Fmt $e.CpuLoad '% carga'), (Fmt $e.GpuTemp '°C'), (Fmt $e.GpuLoad '% carga'),
-        (Fmt $e.CpuTempMax '°C'), (Fmt $e.GpuTempMax '°C'), $e.Pasta
+        (Fmt $e.CpuTempMax '°C'), (Fmt $e.GpuTempMax '°C'), $e.Pasta, $(if ($e.Detalhe) { " Último status do teste: $($e.Detalhe)." } else { '' })
 
     if ($boot -gt $ultima) {
         $kp = Get-Eventos 'System' 'Microsoft-Windows-Kernel-Power' @(41) $ultima.AddMinutes(-2)
@@ -754,6 +755,15 @@ function Test-ExecucaoAnterior {
             Add-Achado CRITICO 'Desligamento durante o teste' ("O computador DESLIGOU/REINICIOU SOZINHO durante o teste anterior (etapa: {0}, às {1:dd/MM HH:mm:ss})" -f $e.Fase, $ultima) $leit
         } else {
             Add-Achado ATENCAO 'Desligamento durante o teste' ("O computador reiniciou durante o teste anterior (etapa: {0}, às {1:dd/MM HH:mm:ss}) - pode ter sido manual" -f $e.Fase, $ultima) $leit
+        }
+        if ("$($e.Fase)" -match 'memória de vídeo') {
+            $quente = ($null -ne $e.GpuTemp -and $e.GpuTemp -ge $LIM.GpuAtencao)
+            Set-ResultadoVram ([pscustomobject]@{
+                    Resultado = 'FAIL'; Metodo = 'travamento do PC durante o teste de VRAM'
+                    Detalhe = ('O PC travou/reiniciou durante o teste de memória de vídeo ({0:dd/MM HH:mm}). {1}GPU a {2} no momento.{3}' -f $ultima, $(if ($e.Detalhe) { "Último status: $($e.Detalhe). " } else { '' }), (Fmt $e.GpuTemp ' °C'), $(if ($quente) { ' Temperatura alta: pode ser superaquecimento das memórias/placa.' } else { ' Sem temperatura alta: aponta para defeito na VRAM (chip, solda) ou na alimentação das memórias.' }))
+                    Testado = '' })
+        } elseif ("$($e.Fase)" -match 'placa de vídeo|combinado') {
+            $script:Flags.GpuFalhou = $true
         }
     } else {
         Add-Achado INFO 'Execução anterior' ("O teste anterior foi interrompido (janela fechada) na etapa: {0}" -f $e.Fase) $leit
@@ -937,6 +947,7 @@ function Invoke-Fase {
         [scriptblock]$Status = { '' }, [scriptblock]$Terminou = { $false }
     )
     $script:FaseAtual = $Nome
+    $script:UltimoStatus = ''
     Write-Etapa $Nome ("duração prevista: {0}{1}" -f (Format-Duracao $Segundos), $(if ($script:Gui) { '' } else { '   (aperte P para pular esta etapa)' }))
     $reg = [pscustomobject]@{ Nome = $Nome; Inicio = Get-Date; Fim = $null; Situacao = 'Concluída'; Obs = '' }
     $script:Fases.Add($reg)
@@ -949,8 +960,9 @@ function Invoke-Fase {
             if ($dec -ge $Segundos) { break }
             if (& $Terminou) { break }
             $s = Read-Sensores
-            Add-Amostra $s
             $extra = & $Status
+            $script:UltimoStatus = "$extra"
+            Add-Amostra $s
             Write-Linha (' {0} | {1} | resta {2}' -f (Format-Leitura $s), $extra, (Format-Duracao ($Segundos - $dec)))
             if ($script:Gui) { Update-GuiLeitura $s $extra ($Segundos - $dec) $Segundos }
             if ($script:CancelarSolicitado) { $reg.Situacao = 'Interrompida pelo usuário'; break }
@@ -2169,7 +2181,7 @@ function Reset-Estado {
     $script:EhNotebook = $false; $script:FonteTempCpu = ''; $script:SemAcpi = $false
     $script:PularSolicitado = $false; $script:CancelarSolicitado = $false
     $script:Modulos = $null; $script:Gpus = $null
-    $script:VramResultado = $null; $script:VkFim = $false; $script:okVramNav = $false
+    $script:VramResultado = $null; $script:VkFim = $false; $script:okVramNav = $false; $script:UltimoStatus = ''
 }
 
 function Test-Cancelado { if ($script:CancelarSolicitado) { throw 'Teste interrompido pelo usuário' } }
