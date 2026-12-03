@@ -2,3 +2,5 @@
 *.bat -text
 *.txt -text
 *.exe binary
+*.dll binary
+*.ico binary

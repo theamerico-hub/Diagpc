@@ -1,0 +1,40 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>DiagPC GPU iniciando</title>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden;cursor:none}
+canvas{width:100vw;height:100vh;display:block}
+#o{position:fixed;top:14px;left:14px;color:#fff;font:16px "Segoe UI",Arial,sans-serif;background:rgba(0,0,0,.65);padding:10px 14px;border-radius:8px}</style></head>
+<body><canvas id="c"></canvas><div id="o">DiagPC - teste de placa de vídeo</div>
+<script>
+var q=new URLSearchParams(location.search),dur=+(q.get('s')||300),t0=performance.now();
+var c=document.getElementById('c'),o=document.getElementById('o'),lost=false;
+function fmt(s){s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+('0'+(s%60)).slice(-2);}
+function fail(m){lost=true;document.title='DiagPC GPU FALHA '+m;o.style.background='#b00000';o.textContent='FALHA NA PLACA DE VIDEO: '+m;}
+var gl=c.getContext('webgl',{antialias:false,powerPreference:'high-performance',preserveDrawingBuffer:false})||c.getContext('experimental-webgl');
+if(!gl){fail('WebGL indisponivel (driver de video?)');}else{
+ var vs='attribute vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}';
+ var fs='precision highp float;uniform vec2 R;uniform float T;uniform float N;'+
+ 'void main(){vec2 uv=(gl_FragCoord.xy*2.0-R)/R.y;vec3 col=vec3(0.0);'+
+ 'for(int i=0;i<2000;i++){float f=float(i);if(f>=N)break;'+
+ 'vec2 p=uv*(1.0+0.15*sin(T*0.3+f*0.01));p+=vec2(sin(T*0.5+f*0.37),cos(T*0.4+f*0.23))*0.6;'+
+ 'float d=abs(length(p)-0.25-0.2*sin(f*0.11+T));'+
+ 'col+=(0.5+0.5*cos(vec3(0.0,2.0,4.0)+f*0.05+T))*0.0015/(d+0.002);}'+
+ 'col*=48.0/max(N,48.0);col=col/(1.0+col);gl_FragColor=vec4(col,1.0);}';
+ function sh(t,s){var x=gl.createShader(t);gl.shaderSource(x,s);gl.compileShader(x);if(!gl.getShaderParameter(x,gl.COMPILE_STATUS))fail('shader: '+gl.getShaderInfoLog(x));return x;}
+ var pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,vs));gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,fs));gl.linkProgram(pr);gl.useProgram(pr);
+ var b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+ gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,-1,1,1,-1,1,1]),gl.STATIC_DRAW);
+ var lp=gl.getAttribLocation(pr,'p');gl.enableVertexAttribArray(lp);gl.vertexAttribPointer(lp,2,gl.FLOAT,false,0,0);
+ var uR=gl.getUniformLocation(pr,'R'),uT=gl.getUniformLocation(pr,'T'),uN=gl.getUniformLocation(pr,'N');
+ c.addEventListener('webglcontextlost',function(e){e.preventDefault();fail('contexto WebGL perdido - driver/GPU travou ou reiniciou');},false);
+ var n=32,frames=0,last=performance.now(),fps=0,W=0,H=0;
+ function resize(){var d=window.devicePixelRatio||1,w=Math.floor(innerWidth*d),h=Math.floor(innerHeight*d);if(w!==W||h!==H){W=w;H=h;c.width=w;c.height=h;gl.viewport(0,0,w,h);}}
+ function frame(now){if(lost)return;resize();
+  gl.uniform2f(uR,W,H);gl.uniform1f(uT,(now-t0)/1000);gl.uniform1f(uN,n);gl.drawArrays(gl.TRIANGLES,0,6);
+  frames++;
+  if(now-last>=1000){fps=frames*1000/(now-last);frames=0;last=now;
+   if(fps>40&&n<2000)n=Math.min(2000,Math.ceil(n*1.3));else if(fps<22&&n>8)n=Math.max(8,Math.floor(n*0.8));
+   var rest=dur-(now-t0)/1000;
+   document.title='DiagPC GPU fps='+fps.toFixed(0)+' carga='+n;
+   o.textContent='DiagPC - teste de placa de video | '+fps.toFixed(0)+' FPS | carga '+n+' | restante '+fmt(rest)+' | Alt+Tab mostra o console';}
+  requestAnimationFrame(frame);}
+ requestAnimationFrame(frame);}
+</script></body></html>

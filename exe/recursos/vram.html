@@ -1,0 +1,101 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>DiagPC VRAM iniciando</title>
+<style>html,body{margin:0;height:100%;background:#0b0d10;overflow:hidden;cursor:none;font-family:"Segoe UI",Arial,sans-serif;color:#e6e9ee}
+#c{position:fixed;left:0;top:0;width:8px;height:8px}
+#box{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);text-align:center;width:80%}
+#t{font-size:30px;font-weight:600;margin-bottom:14px}#o{font-size:18px;color:#aab2bd;white-space:pre-line}
+#bar{height:10px;background:#22262d;border-radius:5px;margin-top:22px;overflow:hidden}#bar div{height:100%;width:0;background:#2f6fdb}</style></head>
+<body><canvas id="c"></canvas><div id="box"><div id="t">DiagPC - teste da memória de vídeo (VRAM)</div><div id="o">Iniciando...</div><div id="bar"><div id="b"></div></div></div>
+<script>
+var q=new URLSearchParams(location.search),dur=+(q.get('s')||300),alvoMB=+(q.get('mb')||1024),t0=performance.now(),gradual=q.get('gradual')==='1';
+var c=document.getElementById('c'),o=document.getElementById('o'),bar=document.getElementById('b'),T=document.getElementById('t');
+var gl=null,pr=null,uT,uS,uP,uW,W=4096,texs=[],fbs=[],buf=null,u32=null,maxTex=0,limite=null;
+var estado='iniciando',passada=0,erros=0,primeiro='',verifMB=0,idx=0,fase='escrita';
+function fmt(s){s=Math.max(0,Math.round(s));return Math.floor(s/60)+':'+('0'+(s%60)).slice(-2);}
+function mbAloc(){return Math.round(texs.length*W*W*4/1048576);}
+function info(){return 'mb='+mbAloc()+' alvo='+alvoMB+' passada='+passada+' erros='+erros+' verificado='+Math.round(verifMB);}
+function titulo(st){document.title='DiagPC VRAM '+st+' '+info();}
+function fail(m){estado='falha';titulo('FALHA '+m);T.textContent='FALHA NA MEMÓRIA DE VÍDEO';T.style.color='#ff6b6b';o.textContent=m;}
+function hex(v){return '0x'+('00000000'+(v>>>0).toString(16).toUpperCase()).slice(-8);}
+function fm(h){h^=h>>>16;h=Math.imul(h,0x85ebca6b);h^=h>>>13;h=Math.imul(h,0xc2b2ae35);h^=h>>>16;return h>>>0;}
+function seedDe(p){return Math.imul(p+1,0x9E3779B1)>>>0;}
+var VS='#version 300 es\nvoid main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));gl_Position=vec4(p*2.0-1.0,0.0,1.0);}';
+var FS='#version 300 es\nprecision highp float;precision highp int;\nuniform uint uT;uniform uint uS;uniform uint uP;uniform uint uW;out vec4 o;\n'+
+'uint fm(uint h){h^=h>>16u;h*=0x85ebca6bu;h^=h>>13u;h*=0xc2b2ae35u;h^=h>>16u;return h;}\n'+
+'void main(){uvec2 p=uvec2(gl_FragCoord.xy);uint i=p.y*uW+p.x;uint tx=uT*0x9E3779B9u;uint v;\n'+
+'if(uP==0u)v=fm(i^tx^uS);else if(uP==1u)v=~fm(i^tx^uS);\n'+
+'else if(uP==2u)v=(((i&1u)==0u)?0x55555555u:0xAAAAAAAAu)^(((uS&1u)!=0u)?0xFFFFFFFFu:0u);\n'+
+'else v=1u<<((i+uS)&31u);\n'+
+'o=vec4(float(v&255u),float((v>>8u)&255u),float((v>>16u)&255u),float(v>>24u))/255.0;}';
+function sh(t,s){var x=gl.createShader(t);gl.shaderSource(x,s);gl.compileShader(x);if(!gl.getShaderParameter(x,gl.COMPILE_STATUS))throw new Error('shader: '+gl.getShaderInfoLog(x));return x;}
+function escrever(ti,fb,pat,seed){gl.bindFramebuffer(gl.FRAMEBUFFER,fb);gl.viewport(0,0,W,W);gl.useProgram(pr);
+ gl.uniform1ui(uT,ti);gl.uniform1ui(uS,seed);gl.uniform1ui(uP,pat);gl.uniform1ui(uW,W);gl.drawArrays(gl.TRIANGLES,0,3);}
+function init(){
+ try{
+  gl=c.getContext('webgl2',{antialias:false,depth:false,stencil:false,alpha:true,powerPreference:'high-performance',preserveDrawingBuffer:false});
+  if(!gl){document.title='DiagPC VRAM SEMWEBGL2';o.textContent='WebGL2 indisponível neste navegador/driver.';estado='falha';return;}
+  gl.disable(gl.DITHER);gl.disable(gl.BLEND);
+  W=Math.min(4096,gl.getParameter(gl.MAX_TEXTURE_SIZE));
+  pr=gl.createProgram();gl.attachShader(pr,sh(gl.VERTEX_SHADER,VS));gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,FS));gl.linkProgram(pr);
+  if(!gl.getProgramParameter(pr,gl.LINK_STATUS))throw new Error('link: '+gl.getProgramInfoLog(pr));
+  gl.bindVertexArray(gl.createVertexArray());
+  uT=gl.getUniformLocation(pr,'uT');uS=gl.getUniformLocation(pr,'uS');uP=gl.getUniformLocation(pr,'uP');uW=gl.getUniformLocation(pr,'uW');
+  if(!buf){buf=new Uint8Array(W*W*4);u32=new Uint32Array(buf.buffer);}
+  texs=[];fbs=[];
+  maxTex=(limite!==null)?limite:Math.max(1,Math.floor(alvoMB/(W*W*4/1048576)));
+  estado='alocando';setTimeout(alocar,0);
+ }catch(e){fail(e.message);}
+}
+function alocar(){
+ if(estado!=='alocando')return;
+ var ini=performance.now();
+ while(texs.length<maxTex&&performance.now()-ini<60){
+  var t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA8,W,W);
+  if(gl.getError()!==gl.NO_ERROR){gl.deleteTexture(t);maxTex=texs.length;break;}
+  var f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);
+  if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE){gl.deleteFramebuffer(f);gl.deleteTexture(t);maxTex=texs.length;break;}
+  escrever(texs.length,f,0,gradual?seedDe(0):12345);gl.finish();
+  if(gl.getError()===gl.OUT_OF_MEMORY){gl.deleteFramebuffer(f);gl.deleteTexture(t);maxTex=texs.length;break;}
+  texs.push(t);fbs.push(f);
+  if(gradual){verificar(texs.length-1);break;}
+ }
+ titulo(gradual?'gradual':'alocando');o.textContent=(gradual?'VRAM gradual: ':'Reservando memória de vídeo: ')+mbAloc()+' de '+alvoMB+' MB'+(gradual?(erros?'  |  ERROS: '+erros:'  |  sem erros até aqui'):'');bar.style.width=Math.min(100,texs.length/Math.max(1,maxTex)*100)+'%';
+ if(estado!=='alocando')return;
+ if(texs.length<maxTex){setTimeout(alocar,gradual?700:0);return;}
+ if(!texs.length){fail('não foi possível reservar memória de vídeo');return;}
+ estado='testando';fase=gradual?'verificacao':'escrita';idx=0;setTimeout(ciclo,0);
+}
+function verificar(ti){
+ gl.bindFramebuffer(gl.FRAMEBUFFER,fbs[ti]);gl.readPixels(0,0,W,W,gl.RGBA,gl.UNSIGNED_BYTE,buf);
+ var pat=passada%4,seed=seedDe(passada),tx=Math.imul(ti,0x9E3779B9)>>>0,n=W*W,e,err=0,i,v;
+ if(pat===0){for(i=0;i<n;i++){e=fm(i^tx^seed);if(u32[i]!==e){err++;if(!primeiro)primeiro='bloco '+ti+' pos '+i+' esperado '+hex(e)+' lido '+hex(u32[i]);}}}
+ else if(pat===1){for(i=0;i<n;i++){e=(~fm(i^tx^seed))>>>0;if(u32[i]!==e){err++;if(!primeiro)primeiro='bloco '+ti+' pos '+i+' esperado '+hex(e)+' lido '+hex(u32[i]);}}}
+ else if(pat===2){var a=(seed&1)?0xAAAAAAAA:0x55555555,b=(seed&1)?0x55555555:0xAAAAAAAA;for(i=0;i<n;i++){e=(i&1)?b:a;if(u32[i]!==e){err++;if(!primeiro)primeiro='bloco '+ti+' pos '+i+' esperado '+hex(e)+' lido '+hex(u32[i]);}}}
+ else{for(i=0;i<n;i++){e=(1<<((i+seed)&31))>>>0;if(u32[i]!==e){err++;if(!primeiro)primeiro='bloco '+ti+' pos '+i+' esperado '+hex(e)+' lido '+hex(u32[i]);}}}
+ erros+=err;verifMB+=W*W*4/1048576;
+}
+function ciclo(){
+ if(estado!=='testando')return;
+ var ini=performance.now();
+ try{
+  if(fase==='escrita'){
+   while(idx<texs.length&&performance.now()-ini<40){escrever(idx,fbs[idx],passada%4,seedDe(passada));idx++;}
+   if(idx>=texs.length){gl.finish();fase='verificacao';idx=0;}
+  }else{
+   verificar(idx);idx++;
+   if(idx>=texs.length){passada++;fase='escrita';idx=0;}
+  }
+  if(gl.isContextLost()){fail('contexto WebGL perdido durante o teste (driver/VRAM travou)');return;}
+ }catch(e){fail(e.message);return;}
+ var rest=dur-(performance.now()-t0)/1000,prog=(fase==='escrita'?idx/texs.length*0.2:0.2+idx/texs.length*0.8);
+ titulo(erros?'ERROS':'testando');
+ bar.style.width=Math.round(prog*100)+'%';bar.style.background=erros?'#c62828':'#2f6fdb';
+ o.textContent='Memória testada: '+mbAloc()+' MB   |   passada '+(passada+1)+' ('+(fase==='escrita'?'gravando':'verificando')+')\n'+
+  (erros?('ERROS ENCONTRADOS: '+erros+'\n'+primeiro):'Erros: 0')+'\nRestante: '+fmt(rest)+'   (Alt+Tab mostra o DiagPC)';
+ setTimeout(ciclo,0);
+}
+c.addEventListener('webglcontextlost',function(e){e.preventDefault();
+ if(estado==='alocando'||estado==='iniciando'){limite=Math.max(1,Math.floor(texs.length*0.7));estado='recuperando';titulo('recuperando');o.textContent='Limite de memória do navegador atingido, ajustando...';}
+ else if(estado!=='falha'){fail('contexto WebGL perdido durante o teste (driver/VRAM travou)');}},false);
+c.addEventListener('webglcontextrestored',function(){if(estado==='recuperando')init();},false);
+init();
+</script></body></html>
