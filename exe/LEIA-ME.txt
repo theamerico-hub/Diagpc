@@ -1,0 +1,18 @@
+﻿DiagPC 1.0 - diagnóstico e teste de estresse de computadores
+Feito por Danilo Américo
+
+COMO USAR
+1. Deixe esta pasta inteira onde quiser (pendrive, Área de Trabalho...). Não precisa instalar.
+2. Abra o DiagPC.exe e confirme a permissão de administrador.
+3. Escolha o tipo de teste e clique em INICIAR TESTE.
+
+O guia completo de 1 página está em Guia-DiagPC.html (também no botão "Ajuda" do programa).
+
+Se o Windows mostrar "O Windows protegeu o computador": clique em "Mais informações" e
+depois em "Executar assim mesmo".
+
+Os relatórios ficam na pasta "Relatorios", criada ao lado do DiagPC.exe.
+O DiagPC avisa sozinho quando sai uma versão nova.
+Problemas? Use o botão "Enviar log" na barra lateral do programa.
+
+Componentes de terceiros e licenças: pasta "licencas".

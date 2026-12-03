@@ -1,0 +1,22 @@
+﻿DiagPC - componentes de terceiros
+==================================
+
+O DiagPC (c) Danilo Américo usa os componentes abaixo, sem alteração, dentro do DiagPC.exe.
+Cada um continua sob a sua própria licença; os textos completos estão nesta pasta.
+
+Componente                      Versão   Licença      Código-fonte
+------------------------------  -------  -----------  ----------------------------------------------------------
+LibreHardwareMonitorLib         0.9.6    MPL-2.0      https://github.com/LibreHardwareMonitor/LibreHardwareMonitor
+DiskInfoToolkit                 -        MPL-2.0      https://github.com/Blacktempel/DiskInfoToolkit
+RAMSPDToolkit-NDD               -        MPL-2.0      https://github.com/Blacktempel/RAMSPDToolkit
+BlackSharp.Core                 -        MPL-2.0      https://github.com/Blacktempel/BlackSharp
+HidSharp                        -        Apache-2.0   https://github.com/IntergatedCircuits/HidSharp
+Bibliotecas Microsoft .NET      -        MIT          https://github.com/dotnet/runtime
+  (System.Memory, System.Text.Json, Microsoft.Bcl.* e afins)
+smartctl (smartmontools)        7.4      GPL-2.0      https://www.smartmontools.org/  (fonte: https://github.com/smartmontools/smartmontools)
+memtest_vulkan                  0.5.0    zlib         https://github.com/GpuZelenograd/memtest_vulkan
+PawnIO (driver, baixado na hora) 2.1.0   GPL-2.0      https://pawnio.eu/
+
+O smartctl e o memtest_vulkan rodam como programas separados (são extraídos para
+%LOCALAPPDATA%\DiagPC\ferramentas). O código-fonte deles pode ser obtido nos endereços acima.
+O driver PawnIO não vai dentro do DiagPC: é baixado do site oficial e instalado só durante o teste.

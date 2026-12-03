@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Guia rápido do DiagPC</title>
+<style>
+@page{size:A4;margin:12mm}
+*{box-sizing:border-box}
+body{font-family:"Segoe UI",Roboto,Arial,sans-serif;color:#1d2330;background:#eef1f5;margin:0;padding:24px;font-size:13.5px;line-height:1.45}
+.pg{max-width:900px;margin:0 auto;background:#fff;border-radius:12px;padding:26px 30px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+header{display:flex;align-items:center;gap:14px;border-bottom:3px solid #4f7cff;padding-bottom:12px;margin-bottom:14px}
+.ico{width:44px;height:44px;border-radius:10px;background:#4f7cff;display:flex;align-items:center;justify-content:center}
+h1{font-size:22px;margin:0}h1 span{color:#4f7cff}
+.sub{color:#5b6573;font-size:12.5px}
+h2{font-size:14.5px;margin:16px 0 6px;color:#2f5fd0}
+.g2{display:grid;grid-template-columns:1fr 1fr;gap:0 26px}
+ol,ul{margin:0;padding-left:19px}li{margin:2px 0}
+table{width:100%;border-collapse:collapse;font-size:12.5px}td,th{padding:4px 6px;border-bottom:1px solid #e6e9ee;text-align:left;vertical-align:top}th{background:#f1f3f7}
+.t{display:inline-block;padding:0 7px;border-radius:5px;color:#fff;font-weight:700;font-size:11px}
+.c{background:#c62828}.a{background:#e08a00}.i{background:#4b7bb5}.o{background:#2e7d32}
+.box{background:#f4f7ff;border-left:4px solid #4f7cff;border-radius:6px;padding:8px 12px;margin-top:10px}
+footer{margin-top:14px;font-size:11px;color:#7a8390;text-align:center}
+@media print{body{background:#fff;padding:0}.pg{box-shadow:none;padding:0}}
+</style></head><body><div class="pg">
+<header>
+<div class="ico"><svg width="28" height="28" viewBox="0 0 28 28"><polyline points="3,15 9,15 12,7 16,21 19,13 25,13" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
+<div><h1>Diag<span>PC</span> · guia rápido</h1><div class="sub">Diagnóstico e teste de estresse de computadores · feito por Danilo Américo</div></div>
+</header>
+
+<div class="g2">
+<div>
+<h2>Como usar</h2>
+<ol>
+<li>Abra o <b>DiagPC.exe</b> e confirme a permissão de administrador.</li>
+<li>Escolha o <b>tipo de teste</b> e, se quiser, os <b>extras</b>.</li>
+<li>Clique em <b>INICIAR TESTE</b> e deixe o PC trabalhar. Não use o computador durante o teste.</li>
+<li>No fim, clique em <b>Abrir relatório</b> ou gere o <b>Laudo PDF</b> para o cliente.</li>
+</ol>
+<h2>Antes de começar</h2>
+<ul>
+<li>Notebook: <b>ligado na tomada</b> (exceto no extra de bateria).</li>
+<li>Feche jogos e programas pesados.</li>
+<li>Se o Windows mostrar "O Windows protegeu o computador": <b>Mais informações → Executar assim mesmo</b>.</li>
+<li>Durante o teste o DiagPC instala o driver <b>PawnIO</b> para ler os sensores e o remove no fim.</li>
+</ul>
+</div>
+<div>
+<h2>Tipos de teste</h2>
+<table>
+<tr><th>Tipo</th><th>Tempo</th><th>Quando usar</th></tr>
+<tr><td><b>Rápido</b></td><td>~10 min</td><td>Triagem na bancada</td></tr>
+<tr><td><b>Completo</b></td><td>~35 min</td><td>PC que desliga, trava ou dá tela azul</td></tr>
+<tr><td><b>Só placa de vídeo</b></td><td>8-20 min</td><td>Artefatos, tela preta, erro 43 (VRAM PASS/FAIL)</td></tr>
+<tr><td><b>Modo vigia</b></td><td>horas</td><td>Travamento que aparece só de vez em quando</td></tr>
+<tr><td><b>Só diagnóstico</b></td><td>~2 min</td><td>Logs, SMART e peças, sem estresse</td></tr>
+<tr><td><b>Personalizado</b></td><td>você escolhe</td><td>Testes e duração à sua escolha</td></tr>
+</table>
+</div>
+</div>
+
+<h2>Extras (botões Padrão / Tudo)</h2>
+<div class="g2"><ul>
+<li><b>Tensões e ventoinhas:</b> fonte +12V/+5V/+3,3V e rotação das ventoinhas.</li>
+<li><b>CPU pesado (AVX2):</b> aquece o processador como o Prime95.</li>
+<li><b>Latência:</b> mede as "travadinhas" (áudio estalando, mouse engasgando).</li>
+<li><b>PCIe, XMP e overclock:</b> slot da placa de vídeo/SSD e perfis de clock.</li>
+</ul><ul>
+<li><b>SSD 4K:</b> velocidade em arquivos pequenos (estilo CrystalDiskMark).</li>
+<li><b>RAM completa no boot:</b> reinicia e testa 100% da memória.</li>
+<li><b>Bateria real:</b> 10 min fora da tomada, mede consumo e autonomia.</li>
+<li><b>Antes e depois:</b> compara com o teste anterior do mesmo PC.</li>
+</ul></div>
+
+<h2>Como ler o resultado</h2>
+<div class="g2"><div>
+<p style="margin:0"><span class="t c">CRÍTICO</span> defeito encontrado, precisa de reparo<br>
+<span class="t a">ATENÇÃO</span> funciona, mas merece cuidado<br>
+<span class="t i">INFO</span> informação, sem problema<br>
+<span class="t o">OK</span> verificado e aprovado</p>
+</div><div>
+<p style="margin:0"><b>PASS / FAIL</b> aparecem nos testes de memória de vídeo (VRAM) e RAM no boot.
+A seção <b>Conclusão</b> do relatório explica a causa mais provável e o que fazer.</p>
+</div></div>
+
+<div class="box"><b>Onde ficam os arquivos:</b> na pasta <b>Relatorios</b>, ao lado do DiagPC.exe (relatório, laudo em PDF e leituras dos sensores).
+<b>Deu algum problema?</b> Clique em <b>Enviar log</b> na barra lateral e descreva o que aconteceu. O DiagPC avisa sozinho quando sai uma versão nova.</div>
+
+<footer>DiagPC · componentes de terceiros e licenças na pasta "licencas" que acompanha o programa</footer>
+</div></body></html>

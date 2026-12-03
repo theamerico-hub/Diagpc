@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
@@ -66,7 +67,7 @@ namespace DiagPCApp {
             lat.RowStyles.Add(RS(SizeType.Absolute, 74)); lat.RowStyles.Add(RS(SizeType.Percent, 100)); lat.RowStyles.Add(RS(SizeType.Absolute, 92));
             lat.Controls.Add(new Logo { Dock = DockStyle.Fill, Versao = Motor.Versao }, 0, 0);
             FlowLayoutPanel nav = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = DT.Lateral, Margin = new Padding(0) };
-            string[][] itens = { new[] { "mon", "Monitor e testes", "" }, new[] { "res", "Resultados", "" }, new[] { "laudo", "Laudo PDF", "" }, new[] { "ad", "Antes e depois", "" }, new[] { "log", "Log completo", "" }, new[] { "cfg", "Configurações", "" } };
+            string[][] itens = { new[] { "mon", "Monitor e testes", "" }, new[] { "res", "Resultados", "" }, new[] { "laudo", "Laudo PDF", "" }, new[] { "ad", "Antes e depois", "" }, new[] { "log", "Log completo", "" }, new[] { "cfg", "Configurações", "" }, new[] { "sup", "Enviar log", "\uE724" }, new[] { "ajuda", "Ajuda", "\uE897" } };
             foreach (string[] it in itens) {
                 ItemMenu b = new ItemMenu { Text = it[1], Icone = it[2], Width = 178, Margin = new Padding(0, 0, 0, 3), Tag = it[0], Selecionado = it[0] == "mon" };
                 nav.Controls.Add(b); menu[it[0]] = b;
@@ -204,6 +205,9 @@ namespace DiagPCApp {
             menu["ad"].Click += (s, e) => { if (temResultado) U.Abrir(motor.ArqHtml + "#antes-depois"); else MessageBox.Show(this, "A comparação aparece no relatório a partir do segundo teste do mesmo PC (extra \"Antes e depois\").", "DiagPC"); };
             menu["laudo"].Click += (s, e) => DialogoLaudo();
             menu["cfg"].Click += (s, e) => DialogoConfig();
+            menu["sup"].Click += (s, e) => EnviarLog();
+            menu["ajuda"].Click += (s, e) => AbrirGuia();
+            Shown += (s, e) => VerificarAtualizacao();
             foreach (ItemMenu b in new[] { menu["mon"], menu["log"] }) {
                 ItemMenu este = b;
                 b.Click += (s, e) => { foreach (ItemMenu o in menu.Values) { o.Selecionado = o == este; o.Invalidate(); } };
@@ -320,7 +324,8 @@ namespace DiagPCApp {
             foreach (ItemMenu b in menu.Values) b.Enabled = true;
             sens.Progresso = 1; sens.TextoProgresso = "concluído"; sens.Atualizar();
             Cabecalho("fim");
-            if (fecharAoTerminar) Close();
+            if (fecharAoTerminar) { Close(); return; }
+            if (atualizacao != null) OferecerAtualizacao();
         }
 
         // ================= IUi =================
@@ -434,6 +439,94 @@ namespace DiagPCApp {
             foreach (Pcie p in motor.PcieRepouso) sens.Linha("PCIe " + p.Tipo, "Gen" + p.GenAtual + " x" + p.LargAtual, "", DT.Texto);
             if (U.Ok(motor.LatenciaMax)) sens.Linha("Latência (pico)", U.N(motor.LatenciaMax, 1) + " ms", "", DT.Texto);
             sens.Atualizar();
+        }
+
+        // ================= atualização =================
+        InfoAtualizacao atualizacao; bool atualizacaoOferecida;
+        void VerificarAtualizacao() {
+            try { string velho = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "DiagPC.novo.exe"); if (File.Exists(velho)) File.Delete(velho); } catch { }
+            Thread t = new Thread(() => {
+                InfoAtualizacao i = Atualizador.Verificar();
+                if (i == null) return;
+                NaUi(() => { atualizacao = i; Log("Nova versão disponível: " + i.Versao, "Cyan"); if (!rodando) OferecerAtualizacao(); });
+            }) { IsBackground = true, Name = "DiagPC-atualizacao" };
+            t.Start();
+        }
+        void OferecerAtualizacao() {
+            if (atualizacao == null || atualizacaoOferecida || rodando) return;
+            atualizacaoOferecida = true;
+            string msg = "Há uma versão nova do DiagPC: " + atualizacao.Versao + " (você está usando a " + Motor.Versao + ")." + (atualizacao.Notas != "" ? "\n\nNovidades: " + atualizacao.Notas : "") + "\n\nAtualizar agora? O DiagPC vai fechar e abrir de novo já atualizado.";
+            if (MessageBox.Show(this, msg, "DiagPC - atualização", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes) return;
+            Cursor = Cursors.WaitCursor;
+            string erro;
+            try { erro = Atualizador.Instalar(atualizacao); } catch (Exception ex) { erro = ex.Message; } finally { Cursor = Cursors.Default; }
+            if (erro != null) { MessageBox.Show(this, erro, "DiagPC - atualização", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+            Program.Registrar("atualização para " + atualizacao.Versao + " agendada; fechando");
+            Close();
+        }
+
+        // ================= suporte e ajuda =================
+        void EnviarLog() {
+            Config cfg = Config.Ler();
+            string quem, oque;
+            using (Form d = Dialogo("DiagPC - enviar log para o suporte", 480, 330)) {
+                d.Controls.Add(Lbl("Enviar log para o suporte", 20, 16, 440, 22, 10.5f, FontStyle.Bold));
+                d.Controls.Add(Lbl(Suporte.Disponivel ? "Vai o log do DiagPC e o último relatório (dados do hardware e do Windows). Nenhum arquivo pessoal é enviado." : "Envio automático indisponível nesta cópia: o pacote será salvo na Área de Trabalho para você mandar.", 20, 42, 440, 36, 8.75f, FontStyle.Regular, DT.Suave));
+                d.Controls.Add(Lbl("Seu nome / assistência", 20, 93, 150, 22, 9.5f, FontStyle.Regular, DT.Suave));
+                TextBox tQuem = Caixa(170, 90, 290, cfg.EmpresaNome != "" ? cfg.EmpresaNome : ""); d.Controls.Add(tQuem);
+                d.Controls.Add(Lbl("O que aconteceu?", 20, 133, 150, 22, 9.5f, FontStyle.Regular, DT.Suave));
+                TextBox tOque = Caixa(170, 130, 290, "", true); d.Controls.Add(tOque);
+                Botao ok = new Botao { Text = Suporte.Disponivel ? "Enviar" : "Salvar", Estilo = "Primario", Location = new Point(300, 276), Size = new Size(160, 38), BackColor = DT.Lateral };
+                ok.Click += (s, e) => { d.DialogResult = DialogResult.OK; d.Close(); };
+                d.Controls.Add(ok);
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                quem = tQuem.Text.Trim(); oque = tOque.Text.Trim();
+            }
+            string nome = "DiagPC-suporte_" + Environment.MachineName + "_" + DateTime.Now.ToString("yyyy-MM-dd_HH-mm") + ".zip";
+            string tmp = Path.Combine(Path.GetTempPath(), nome);
+            Cursor = Cursors.WaitCursor;
+            try {
+                CriarPacote(tmp, quem, oque);
+                if (Suporte.Disponivel) {
+                    string leg = "DiagPC " + Motor.Versao + " · " + Environment.MachineName + (quem != "" ? "\nDe: " + quem : "") + (oque != "" ? "\n" + oque : "") + (motor.Veredito != "" ? "\nResultado: " + motor.Veredito : "");
+                    string erro = Suporte.Enviar(tmp, leg);
+                    if (erro == null) {
+                        Log("Log enviado para o suporte.", "Green");
+                        MessageBox.Show(this, "Log enviado para o suporte. Obrigado!", "DiagPC", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        return;
+                    }
+                    Log("Não foi possível enviar o log: " + erro, "Yellow");
+                }
+                string destino = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), nome);
+                File.Copy(tmp, destino, true);
+                Process.Start("explorer.exe", "/select,\"" + destino + "\"");
+                MessageBox.Show(this, (Suporte.Disponivel ? "Não consegui enviar pela internet agora. " : "") + "O pacote foi salvo na Área de Trabalho:\n\n" + nome + "\n\nMande esse .zip para o suporte (WhatsApp ou e-mail).", "DiagPC - enviar log", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            } catch (Exception ex) { MessageBox.Show(this, "Não foi possível criar o pacote de suporte: " + ex.Message, "DiagPC", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            finally { Cursor = Cursors.Default; try { File.Delete(tmp); } catch { } }
+        }
+        void CriarPacote(string destino, string quem, string oque) {
+            string pasta = motor.PastaRel;
+            if (pasta == null || !Directory.Exists(pasta)) {
+                DirectoryInfo ult = null;
+                try { ult = new DirectoryInfo(Caminhos.Relatorios).GetDirectories().OrderByDescending(x => x.LastWriteTime).FirstOrDefault(); } catch { }
+                pasta = ult != null ? ult.FullName : null;
+            }
+            if (File.Exists(destino)) File.Delete(destino);
+            using (ZipSimples z = new ZipSimples(destino)) {
+                z.AdicionarTexto("informacoes.txt", "DiagPC " + Motor.Versao + "\r\nPC: " + Environment.MachineName + "\r\nWindows: " + U.PS(U.Wmi1("SELECT Caption FROM Win32_OperatingSystem"), "Caption") + " " + Environment.OSVersion.Version +
+                    "\r\n64 bits: " + Environment.Is64BitOperatingSystem + "\r\n.NET: " + Environment.Version + "\r\nExecutável: " + Application.ExecutablePath + "\r\nGerado em: " + DateTime.Now.ToString("dd/MM/yyyy HH:mm:ss") +
+                    "\r\nDe: " + quem + "\r\nO que aconteceu: " + oque + "\r\n");
+                z.AdicionarTexto("log-da-tela.txt", rtLog.Text.Replace("\n", "\r\n"));
+                z.AdicionarTexto("achados-da-tela.txt", rtAchados.Text.Replace("\n", "\r\n"));
+                z.AdicionarArquivo(Program.ArqLog, "DiagPC-inicio.log");
+                z.AdicionarArquivo(Path.Combine(Caminhos.Relatorios, ".estado-anterior.json"), "estado-anterior.json");
+                if (pasta != null) foreach (string f in Directory.GetFiles(pasta)) if (!f.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)) z.AdicionarArquivo(f, "relatorio/" + Path.GetFileName(f));
+            }
+        }
+        void AbrirGuia() {
+            string f = Path.Combine(Path.GetTempPath(), "DiagPC-guia.html");
+            try { File.WriteAllText(f, U.Recurso("guia.html") ?? "", new System.Text.UTF8Encoding(true)); U.Abrir(f); }
+            catch (Exception ex) { MessageBox.Show(this, "Não foi possível abrir o guia: " + ex.Message, "DiagPC"); }
         }
 
         // ================= diálogos =================
