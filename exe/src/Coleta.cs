@@ -350,7 +350,7 @@ namespace DiagPCApp {
                 foreach (Lhm.Hw hw in lhm.Ler().Where(h => h.Tipo == "Storage")) {
                     Disco x = Discos.FirstOrDefault(dd => dd.Nome.Contains(hw.Nome) || hw.Nome.Contains(dd.Nome));
                     if (x == null) continue;
-                    Lhm.Sensor tp = hw.Sensores.FirstOrDefault(s => s.Tipo == "Temperature" && s.Valor > 0);
+                    Lhm.Sensor tp = TempDisco(hw.Sensores);
                     if (x.Temperatura == "--" && tp != null) x.Temperatura = U.N(tp.Valor) + " °C";
                     if (x.SaudePct >= 0) continue;
                     Lhm.Sensor usado = hw.Sensores.FirstOrDefault(s => s.Nome == "Percentage Used" && U.Ok(s.Valor));

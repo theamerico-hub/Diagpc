@@ -22,7 +22,7 @@ namespace DiagPCApp {
     public class CanceladoException : Exception { public CanceladoException() : base("Teste interrompido pelo usuário") { } }
 
     public partial class Motor {
-        public const string Versao = "1.0-teste (exe)";
+        public const string Versao = "1.0.1-teste (exe)";
         public static readonly string[] ExtrasChaves = { "Tensoes", "AVX", "Latencia", "PCIe", "SSD4K", "RamBoot", "Bateria", "AntesDepois" };
         public static readonly Dictionary<string, string[]> ExtrasInfo = new Dictionary<string, string[]> {
             { "Tensoes", new[] { "Tensões e ventoinhas", "fonte +12V/+5V/+3,3V e RPM" } },

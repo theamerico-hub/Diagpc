@@ -47,7 +47,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
-$VersaoDiag = '2.0.2'
+$VersaoDiag = '2.0.3'
 
 # ---------------------------------------------------------------------------
 #  Administrador
@@ -992,6 +992,16 @@ function Initialize-Sensores {
     if (-not $script:NvSmi) { $cmd = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue; if ($cmd) { $script:NvSmi = $cmd.Source } }
 }
 
+# NVMe: o LibreHardwareMonitor também publica os LIMITES do SSD (ex.: 'Warning Temperature' 84 °C) como sensores de
+# temperatura. Usa a temperatura principal (Composite), igual ao HD Sentinel/CrystalDiskInfo, e ignora os limites.
+function Select-TempDisco($sensores) {
+    $v = @($sensores | Where-Object { $_.SensorType.ToString() -eq 'Temperature' -and $null -ne $_.Value -and $_.Value -gt 0 -and $_.Value -lt 125 -and $_.Name -notmatch 'Warning|Critical|Threshold|Limit|Max|Min|Alarm|Trip' })
+    $c = $v | Where-Object { $_.Name -match 'Composite' } | Select-Object -First 1
+    if (-not $c) { $c = $v | Where-Object { $_.Name -eq 'Temperature' } | Select-Object -First 1 }
+    if (-not $c) { $c = $v | Select-Object -First 1 }
+    return $c
+}
+
 function Read-Sensores {
     $s = [pscustomobject]@{
         Hora = Get-Date; Fase = $script:FaseAtual
@@ -1059,7 +1069,7 @@ function Read-Sensores {
                         }
                     }
                 } elseif ($tipo -eq 'Storage') {
-                    if ($temps.Count) { $s.DiscoTemp = Get-Max $s.DiscoTemp ($temps | Measure-Object Value -Maximum).Maximum }
+                    $dt = Select-TempDisco $temps; if ($dt) { $s.DiscoTemp = Get-Max $s.DiscoTemp $dt.Value }
                 }
             }
         } catch {}
@@ -1938,7 +1948,7 @@ function Get-SaudeArmazenamento {
                 $sens = @($hw.Sensors)
                 Write-SmartLog ("LHM: {0} -> {1}" -f $nmL, (($sens | ForEach-Object { '{0}={1}' -f $_.Name, $_.Value }) -join '; '))
                 if (-not $row) { continue }
-                $tmp = $sens | Where-Object { $_.SensorType.ToString() -eq 'Temperature' -and $_.Value -gt 0 } | Select-Object -First 1
+                $tmp = Select-TempDisco $sens
                 if ($row.Temperatura -eq '--' -and $tmp) { $row.Temperatura = '{0:N0} °C' -f $tmp.Value }
                 if ($null -ne $row.SaudePct) { continue }
                 $usado = $sens | Where-Object { $_.Name -eq 'Percentage Used' -and $null -ne $_.Value } | Select-Object -First 1

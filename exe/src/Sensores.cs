@@ -152,6 +152,12 @@ namespace DiagPCApp {
             if (pawnInstalado && !Config.Ler().ManterPawnIO) { try { DesinstalarPawnIO(); } catch { } pawnInstalado = false; }
         }
 
+        // NVMe: o LibreHardwareMonitor também publica os LIMITES do SSD (ex.: "Warning Temperature" 84 °C) como sensores de
+        // temperatura. Usa a temperatura principal (Composite), igual ao HD Sentinel/CrystalDiskInfo, e ignora limites.
+        public static Lhm.Sensor TempDisco(IEnumerable<Lhm.Sensor> temps) {
+            List<Lhm.Sensor> v = temps.Where(x => x.Tipo == "Temperature" && U.Ok(x.Valor) && x.Valor > 0 && x.Valor < 125 && !Tem(x.Nome, "Warning|Critical|Threshold|Limit|Max|Min|Alarm|Trip")).ToList();
+            return v.FirstOrDefault(x => Tem(x.Nome, "Composite")) ?? v.FirstOrDefault(x => x.Nome == "Temperature") ?? v.FirstOrDefault();
+        }
         static bool Tem(string s, string padrao) { return Regex.IsMatch(s ?? "", padrao, RegexOptions.IgnoreCase); }
 
         public Amostra LerSensores() {
@@ -201,7 +207,7 @@ namespace DiagPCApp {
                                 }
                             }
                         } else if (hw.Tipo == "Storage") {
-                            if (temps.Count > 0) s.DiscoTemp = U.Max(s.DiscoTemp, temps.Max(x => x.Valor));
+                            Lhm.Sensor dt = TempDisco(temps); if (dt != null) s.DiscoTemp = U.Max(s.DiscoTemp, dt.Valor);
                         }
                     }
                 } catch { }
