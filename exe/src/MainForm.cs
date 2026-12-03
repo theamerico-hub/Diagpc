@@ -25,9 +25,11 @@ namespace DiagPCApp {
         NumericUpDown nMin, nDias;
 
         public MainForm() {
+            Program.Registrar("criando motor");
             motor = new Motor(this);
             motor.TemBateria = U.Wmi1("SELECT BatteryStatus FROM Win32_Battery") != null;
             motor.RamTotalGB = Math.Round(U.PD(U.Wmi1("SELECT TotalPhysicalMemory FROM Win32_ComputerSystem"), "TotalPhysicalMemory") / 1073741824.0);
+            Program.Registrar("montando janela");
             Montar();
         }
 
