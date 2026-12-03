@@ -105,7 +105,7 @@ Erros de CRC (cabo SATA) são avisados à parte e não reduzem a saúde.
 - [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) v0.9.6 (MPL-2.0),
   baixado do GitHub oficial na primeira execução, para ler as temperaturas.
 - [PawnIO](https://github.com/namazso/PawnIO.Setup) 2.1.0: driver assinado que o LibreHardwareMonitor usa para ler
-  CPU e placa-mãe. O DiagPC pergunta antes de instalar e remove no fim do teste. Substitui o antigo WinRing0, que o
+  CPU e placa-mãe. O DiagPC instala sozinho quando precisa e remove no fim do teste (ou mantém, se marcado em Configurações). Substitui o antigo WinRing0, que o
   Windows Defender bloqueia; se um DiagPC antigo deixou o WinRing0 no PC, ele é removido automaticamente.
 - [memtest_vulkan](https://github.com/GpuZelenograd/memtest_vulkan) v0.5.0 – `ferramentas/memtest_vulkan.exe`
   (licença zlib, © GpuZelenograd).

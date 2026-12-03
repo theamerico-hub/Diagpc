@@ -47,7 +47,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
-$VersaoDiag = '2.0.1'
+$VersaoDiag = '2.0.2'
 
 # ---------------------------------------------------------------------------
 #  Administrador
@@ -962,8 +962,7 @@ function Initialize-Sensores {
         }
     }
     if ((Test-Path $dll) -and -not (Test-PawnIO)) {
-        if (Confirm-PawnIO) { [void](Install-PawnIO) }
-        else { $script:LHMErro = 'driver PawnIO não instalado (temperatura da CPU indisponível)' }
+        [void](Install-PawnIO)
     }
     if (Test-Path $dll) {
         try {
