@@ -36,7 +36,7 @@ namespace DiagPCApp {
             string fase = U.JS(e, "Fase");
             if (boot > ultima) {
                 List<Evento> kp = Eventos.Ler("System", "Microsoft-Windows-Kernel-Power", new[] { 41 }, ultima.AddMinutes(-2));
-                Flags["DesligouNoTeste"] = true;
+                Flags["DesligouNoTeste"] = true; Flags["FaseDesligou"] = fase;
                 double ct = U.JD(e, "CpuTemp"), gt = U.JD(e, "GpuTemp");
                 Flags["TempAoDesligar"] = U.Max(ct, gt);
                 Flags["QuenteAoDesligar"] = (U.Ok(ct) && ct >= CpuAtencao) || (U.Ok(gt) && gt >= GpuAtencao);

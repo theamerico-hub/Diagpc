@@ -1,6 +1,6 @@
 {
- "versao": "1.0",
- "sha256": "bedeed78cb744fdd701c15538005adda2e86bfd0bf447f95edcb2ae926d8707c",
- "tamanho": 7156736,
- "notas": "Primeira versão oficial: atualização automática, Enviar log e guia rápido."
+ "versao": "1.1",
+ "sha256": "c4b4579cb513926ebbfda0b667dfb4284cb5480f94c295606ee98d6ffa6164cf",
+ "tamanho": 11665408,
+ "notas": "Novo modo \"Simular uso\": horas de navegação, vídeo, escritório, jogo leve, picos e ocioso, com detector de congelamento."
 }

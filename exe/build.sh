@@ -3,7 +3,7 @@
 set -e
 cd "$(dirname "$0")"
 RES=""
-for f in recursos/gpu.html recursos/vram.html recursos/guia.html; do RES="$RES -resource:$f,$(basename $f)"; done
+for f in recursos/gpu.html recursos/vram.html recursos/guia.html recursos/uso.html recursos/uso.mp4; do RES="$RES -resource:$f,$(basename $f)"; done
 for f in smartctl.exe memtest_vulkan.exe avx_stress.exe; do RES="$RES -resource:recursos/$f,ferramentas/$f"; done
 for f in recursos/lhm/*.dll; do RES="$RES -resource:$f,lhm/$(basename $f)"; done
 # Referências do .NET Framework 4.8 (github.com/mono/reference-assemblies) para não usar APIs que só existem no Mono

@@ -22,7 +22,7 @@ namespace DiagPCApp {
     public class CanceladoException : Exception { public CanceladoException() : base("Teste interrompido pelo usuário") { } }
 
     public partial class Motor {
-        public const string Versao = "1.0";
+        public const string Versao = "1.1";
         public static readonly string[] ExtrasChaves = { "Tensoes", "AVX", "Latencia", "PCIe", "SSD4K", "RamBoot", "Bateria", "AntesDepois" };
         public static readonly Dictionary<string, string[]> ExtrasInfo = new Dictionary<string, string[]> {
             { "Tensoes", new[] { "Tensões e ventoinhas", "fonte +12V/+5V/+3,3V e RPM" } },
@@ -36,10 +36,10 @@ namespace DiagPCApp {
         };
         public static readonly Dictionary<string, string> NomesEtapa = new Dictionary<string, string> {
             { "Repouso", "Repouso" }, { "Latencia", "Latência" }, { "Coleta", "Logs e SMART" }, { "SSD", "SSD" }, { "RAM", "RAM" }, { "CPU", "CPU" },
-            { "VRAM", "VRAM" }, { "GPU", "GPU" }, { "Combo", "CPU+GPU" }, { "Vigia", "Vigia" }, { "Bateria", "Bateria" }
+            { "VRAM", "VRAM" }, { "GPU", "GPU" }, { "Combo", "CPU+GPU" }, { "Vigia", "Vigia" }, { "Uso", "Uso simulado" }, { "Bateria", "Bateria" }
         };
         public static readonly Dictionary<string, string> NomesModo = new Dictionary<string, string> {
-            { "Rapido", "TESTE RÁPIDO" }, { "Completo", "TESTE COMPLETO" }, { "PlacaVideo", "PLACA DE VÍDEO" }, { "Vigia", "MODO VIGIA" }, { "Diagnostico", "SÓ DIAGNÓSTICO" }, { "Personalizado", "PERSONALIZADO" }
+            { "Rapido", "TESTE RÁPIDO" }, { "Completo", "TESTE COMPLETO" }, { "PlacaVideo", "PLACA DE VÍDEO" }, { "Vigia", "MODO VIGIA" }, { "Uso", "SIMULAR USO" }, { "Diagnostico", "SÓ DIAGNÓSTICO" }, { "Personalizado", "PERSONALIZADO" }
         };
 
         // limites (°C)
@@ -148,6 +148,7 @@ namespace DiagPCApp {
             if (!SemGPU) l.Add("GPU");
             if (!SemCPU && !SemGPU) l.Add("Combo");
             if (Modo == "Vigia") l.Add("Vigia");
+            if (Modo == "Uso") l.Add("Uso");
             if (Extra("Bateria") && TemBateria) l.Add("Bateria");
             return l;
         }
@@ -157,7 +158,7 @@ namespace DiagPCApp {
                 case "Rapido": SemVRAM = true; TamDiscoMB = 1024; break;
                 case "Completo": TamDiscoMB = 4096; break;
                 case "Diagnostico": SemCPU = SemRAM = SemDisco = SemGPU = SemVRAM = true; break;
-                case "Vigia": SemCPU = SemRAM = SemDisco = SemGPU = SemVRAM = true; break;
+                case "Vigia": case "Uso": SemCPU = SemRAM = SemDisco = SemGPU = SemVRAM = true; break;
                 case "PlacaVideo": SemCPU = SemRAM = SemDisco = true; SemVRAM = false; SemGPU = TesteGPU != "Completo"; break;
                 case "Personalizado": TamDiscoMB = Math.Min(8192, Math.Max(1024, Minutos * 100)); break;
             }
@@ -182,6 +183,7 @@ namespace DiagPCApp {
             foreach (KeyValuePair<string, double> kv in pesos) Tempos[kv.Key] = (int)(orc * kv.Value / soma);
             if (Tempos.ContainsKey("VRAM") && Tempos["VRAM"] < 330 && TesteGPU != "Gradual") Tempos["VRAM"] = 330;
             if (Modo == "Vigia") Tempos["Vigia"] = Math.Max(300, Minutos * 60 - fixo);
+            if (Modo == "Uso") Tempos["Uso"] = Math.Max(600, Minutos * 60 - fixo);
             PlanoEtapas = ListaEtapas();
             TotalPlanejado = fixo + tBat + Tempos.Values.Sum();
             ui.DefinirEtapas(PlanoEtapas.Select(k => NomesEtapa[k]).ToArray());
@@ -196,7 +198,7 @@ namespace DiagPCApp {
         void Reiniciar() {
             Achados.Clear(); Amostras.Clear(); Fases.Clear(); EventosRel.Clear(); EventosTipo.Clear(); Discos.Clear(); Conclusoes.Clear();
             Inv.Clear(); InvOrdem.Clear(); Flags.Clear(); PassFail.Clear(); PassFailOrdem.Clear(); MaxSens.Clear(); PcieRepouso.Clear(); PcieCarga.Clear();
-            Modulos.Clear(); Gpus.Clear(); VramResultado = null; resumo4k = null; resumoBateria = null; LatenciaMax = double.NaN;
+            Modulos.Clear(); Gpus.Clear(); lock (UsoOcorrencias) UsoOcorrencias.Clear(); VramResultado = null; resumo4k = null; resumoBateria = null; LatenciaMax = double.NaN;
             Concluido = false; Pular = false; Cancelar = false; csvIniciado = false; etapaIdx = -1; etapaAtual = null; UltimoStatus = "";
             InicioGeral = DateTime.Now; InicioTestes = DateTime.MinValue; FaseAtual = "Início";
             PastaRel = Path.Combine(Caminhos.Relatorios, Environment.MachineName + "_" + DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss"));
@@ -332,6 +334,8 @@ namespace DiagPCApp {
                 if (!SemGPU) { IniciarEtapa("GPU"); Seguro("Estresse da GPU", () => { gpuOk = TesteGpu(); }); FecharEtapa(); }
                 TestarCancelado();
                 if (!SemCPU && !SemGPU && gpuOk) { IniciarEtapa("Combo"); Seguro("Teste combinado", () => TesteCombo(nThreads)); FecharEtapa(); }
+                TestarCancelado();
+                if (Modo == "Uso") { IniciarEtapa("Uso"); Seguro("Uso simulado", () => SimularUso(Tempos["Uso"])); FecharEtapa(); }
                 TestarCancelado();
                 if (Modo == "Vigia") { IniciarEtapa("Vigia"); Seguro("Modo vigia", () => Vigia(Tempos["Vigia"])); FecharEtapa(); }
                 TestarCancelado();

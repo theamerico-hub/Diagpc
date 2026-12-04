@@ -141,7 +141,7 @@ namespace DiagPCApp {
             Cartao cM = new Cartao { Dock = DockStyle.Fill, Titulo = "Tipo de teste", Margin = new Padding(0, 0, 12, 0), Padding = new Padding(14, 36, 14, 10) };
             FlowLayoutPanel fm = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, BackColor = DT.Cartao };
             cM.Controls.Add(fm);
-            string[][] lmod = { new[] { "Rapido", "Rápido", "~10 min · triagem rápida" }, new[] { "Completo", "Completo", "~35 min · recomendado para \"desliga\" e \"trava\"" }, new[] { "PlacaVideo", "Só placa de vídeo", "VRAM (PASS/FAIL), VRAM gradual ou estresse" }, new[] { "Vigia", "Modo vigia", "monitora por horas e pega travamento intermitente" }, new[] { "Diagnostico", "Só diagnóstico", "~2 min · logs, SMART e inventário, sem estresse" }, new[] { "Personalizado", "Personalizado", "você escolhe os testes e o tempo" } };
+            string[][] lmod = { new[] { "Rapido", "Rápido", "~10 min · triagem rápida" }, new[] { "Completo", "Completo", "~35 min · recomendado para \"desliga\" e \"trava\"" }, new[] { "PlacaVideo", "Só placa de vídeo", "VRAM (PASS/FAIL), VRAM gradual ou estresse" }, new[] { "Vigia", "Modo vigia", "monitora por horas e pega travamento intermitente" }, new[] { "Uso", "Simular uso", "horas de navegação, vídeo, escritório, picos e ocioso" }, new[] { "Diagnostico", "Só diagnóstico", "~2 min · logs, SMART e inventário, sem estresse" }, new[] { "Personalizado", "Personalizado", "você escolhe os testes e o tempo" } };
             foreach (string[] md in lmod) {
                 Opcao o = new Opcao { Text = md[1], Descricao = md[2], Tag = md[0], Grupo = "modo", Height = 44, Margin = new Padding(0, 0, 0, 6), Selecionado = md[0] == "Completo" };
                 o.Escolhido += (s, e) => AtualizarOpcoes();
@@ -258,14 +258,14 @@ namespace DiagPCApp {
             bool pers = m == "Personalizado";
             Marca[] testes = { ckRam, ckCpu, ckVram, ckGpu, ckDisco };
             foreach (Marca c in testes) c.Enabled = pers;
-            nMin.Enabled = pers || m == "PlacaVideo" || m == "Vigia";
+            nMin.Enabled = pers || m == "PlacaVideo" || m == "Vigia" || m == "Uso";
             Dictionary<string, int[]> marcar = new Dictionary<string, int[]> {
-                { "Rapido", new[] { 1, 1, 0, 1, 1 } }, { "Completo", new[] { 1, 1, 1, 1, 1 } }, { "Diagnostico", new[] { 0, 0, 0, 0, 0 } }, { "Vigia", new[] { 0, 0, 0, 0, 0 } },
+                { "Rapido", new[] { 1, 1, 0, 1, 1 } }, { "Completo", new[] { 1, 1, 1, 1, 1 } }, { "Diagnostico", new[] { 0, 0, 0, 0, 0 } }, { "Vigia", new[] { 0, 0, 0, 0, 0 } }, { "Uso", new[] { 0, 0, 0, 0, 0 } },
                 { "PlacaVideo", new[] { 0, 0, 1, gs == "Completo" ? 1 : 0, 0 } } };
             if (marcar.ContainsKey(m)) for (int i = 0; i < 5; i++) testes[i].Marcado = marcar[m][i] == 1;
             if (m != ultimoModo || (m == "PlacaVideo" && gs != ultimoGpu)) {
                 int min = 0;
-                switch (m) { case "Rapido": min = 10; break; case "Completo": min = 35; break; case "Diagnostico": min = 2; break; case "Vigia": min = 120; break; case "Personalizado": min = 45; break; }
+                switch (m) { case "Rapido": min = 10; break; case "Completo": min = 35; break; case "Diagnostico": min = 2; break; case "Vigia": min = 120; break; case "Uso": min = 120; break; case "Personalizado": min = 45; break; }
                 if (m == "PlacaVideo") min = gs == "Vram" ? 10 : gs == "Gradual" ? 8 : 20;
                 if (min > 0) nMin.Value = Math.Max(nMin.Minimum, Math.Min(nMin.Maximum, min));
                 ultimoModo = m; ultimoGpu = gs;

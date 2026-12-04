@@ -22,6 +22,8 @@ namespace DiagPCApp {
             if (Flag("DesligouNoTeste")) {
                 object t; Flags.TryGetValue("TempAoDesligar", out t);
                 if (Flag("QuenteAoDesligar")) C.Add("O PC desligou durante o teste anterior com temperatura alta (" + U.F(t is double ? (double)t : double.NaN, "°C") + "): SUPERAQUECIMENTO é a causa mais provável. Limpeza completa, pasta térmica nova e conferir coolers.");
+                else if (Convert.ToString(Flags.ContainsKey("FaseDesligou") ? Flags["FaseDesligou"] : "") == "Uso: Picos") C.Add("O PC desligou no uso simulado bem nos PICOS de carga, sem temperatura alta: forte suspeita de FONTE (não aguenta a subida brusca de consumo) ou VRM da placa-mãe.");
+                else if (Convert.ToString(Flags.ContainsKey("FaseDesligou") ? Flags["FaseDesligou"] : "") == "Uso: Ocioso") C.Add("O PC desligou/reiniciou no uso simulado com o PC OCIOSO: suspeite de estados de economia de energia (C-States), BIOS/chipset desatualizados ou fonte com problema em carga baixa.");
                 else C.Add("O PC desligou durante o teste anterior SEM temperatura alta: forte suspeita de FONTE (fraca, defeituosa ou genérica), alimentação (tomada/estabilizador/filtro) ou placa-mãe/VRM.");
             }
             if (FlagInt("Desligamentos") > 0 && FlagInt("DesligSemTela") > 0) {
@@ -30,6 +32,7 @@ namespace DiagPCApp {
                 else if (!Fases.Any(f => Tem(f.Nome, "Estresse|combinado"))) C.Add("Há desligamentos sem tela azul nos logs, mas nenhum teste de estresse foi feito nesta execução: rode o modo Completo para ver se é superaquecimento ou fonte.");
                 else C.Add("Desligamentos sem tela azul, mas as temperaturas ficaram normais e o PC aguentou o teste: verifique fonte (falha intermitente), cabo de força, tomada/estabilizador, botão power e se o usuário está forçando o desligamento depois de travar.");
             }
+            string cu = ConclusaoUso(); if (cu != null) C.Add(cu);
             if (Flag("RamErros") || Flag("BsodRam")) C.Add("MEMÓRIA RAM suspeita: teste um pente por vez, limpe os contatos (borracha), desative XMP/DOCP na BIOS. Para confirmar, use MemTest86 em pendrive.");
             if (Flag("DiscoErros") || Flag("SmartRuim") || Flag("BsodDisco")) C.Add("SSD/HD com problema: faça BACKUP imediatamente e substitua. Em SATA, troque o cabo antes de condenar o disco.");
             else if (FlagInt("DiscoAvisos") > 0) C.Add("Avisos de disco nos logs (resets/retentativas) explicam travamentos de alguns segundos: cabo SATA, firmware do SSD, modo AHCI e saúde do disco.");
@@ -120,7 +123,18 @@ ul.conc{padding:0}
             sb.Append("</ul><h2>Problemas e verificações</h2><table><tr><th style=\"width:90px\">Nível</th><th style=\"width:170px\">Área</th><th>Resultado</th></tr>");
             foreach (Achado x in ach) sb.Append("<tr><td><span class='tag " + x.Nivel + "'>" + RotuloNivel[x.Nivel] + "</span></td><td>" + U.H(x.Categoria) + "</td><td>" + U.H(x.Titulo) + (x.Detalhe != "" ? "<div class='det'>" + U.H(x.Detalhe) + "</div>" : "") + "</td></tr>");
             sb.Append("</table><h2>Etapas executadas</h2><table><tr><th>Etapa</th><th>Duração</th><th>Situação</th><th>CPU máx</th><th>CPU carga</th><th>CPU clock</th><th>GPU máx</th><th>GPU carga</th><th>Disco máx</th></tr>");
-            foreach (Fase f in Fases) {
+            List<Fase> fasesRel = Fases;
+            if (Fases.Count(x => x.Nome.StartsWith("Uso: ")) > 0) {
+                fasesRel = new List<Fase>();
+                foreach (Fase f in Fases) {
+                    if (!f.Nome.StartsWith("Uso: ")) { fasesRel.Add(f); continue; }
+                    if (fasesRel.Any(x => x.Nome == f.Nome)) continue;
+                    List<Fase> g = Fases.Where(x => x.Nome == f.Nome).ToList();
+                    double seg = g.Sum(x => ((x.Fim ?? DateTime.Now) - x.Inicio).TotalSeconds);
+                    fasesRel.Add(new Fase { Nome = f.Nome, Inicio = DateTime.Now.AddSeconds(-seg), Fim = DateTime.Now, Situacao = g.Count + "x", Obs = "" });
+                }
+            }
+            foreach (Fase f in fasesRel) {
                 Stats st = StatsFase(f.Nome);
                 string sit = U.H(f.Situacao) + (f.Obs != "" ? "<div class='det'>" + U.H(f.Obs) + "</div>" : "");
                 sb.AppendFormat("<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td><td>{5}</td><td>{6}</td><td>{7}</td><td>{8}</td></tr>", U.H(f.Nome), f.Fim.HasValue ? U.Dur((f.Fim.Value - f.Inicio).TotalSeconds) : "--", sit,
@@ -129,6 +143,16 @@ ul.conc{padding:0}
             sb.Append("</table>");
             string svg = GraficoSvg();
             if (svg != "") sb.Append("<h2>Temperaturas ao longo do teste</h2><div class='leg'><span><i style='background:#d9363e'></i>CPU °C</span><span><i style='background:#2f6fdb'></i>GPU °C</span><span><i style='background:#c9ced6'></i>Carga da CPU (%)</span></div>" + svg);
+            List<Ocorrencia> ocs; lock (UsoOcorrencias) ocs = UsoOcorrencias.ToList();
+            if (Modo == "Uso") {
+                sb.Append("<h2>Uso simulado - ocorrências</h2>");
+                if (ocs.Count == 0) sb.Append("<div class='det'>Nenhum travamento, congelamento ou erro durante o uso simulado.</div>");
+                else {
+                    sb.Append("<table><tr><th style='width:90px'>Hora</th><th style='width:120px'>Cena</th><th style='width:130px'>Tipo</th><th>Detalhe</th></tr>");
+                    foreach (Ocorrencia o in ocs.OrderBy(x => x.Hora)) sb.Append("<tr><td>" + o.Hora.ToString("dd/MM HH:mm:ss") + "</td><td>" + U.H(o.Cena) + "</td><td><span class='tag " + (o.Critica ? "CRITICO" : "ATENCAO") + "'>" + U.H(o.Tipo) + "</span></td><td>" + U.H(o.Texto) + "</td></tr>");
+                    sb.Append("</table>");
+                }
+            }
             sb.Append(HtmlAntesDepois());
             sb.Append("<h2>Hardware</h2><table>");
             foreach (string k in InvOrdem) sb.Append("<tr><th style='width:200px'>" + U.H(k) + "</th><td>" + U.H(Inv[k]) + "</td></tr>");
