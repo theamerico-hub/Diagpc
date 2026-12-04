@@ -2157,6 +2157,7 @@ function New-Relatorio {
     $dur = Format-Duracao ((Get-Date) - $script:InicioGeral).TotalSeconds
     $rotulo = @{ CRITICO = 'CRÍTICO'; ATENCAO = 'ATENÇÃO'; INFO = 'INFO'; OK = 'OK' }
 
+    $nOk = @($achados | Where-Object Nivel -eq 'OK').Count
     $sb = New-Object Text.StringBuilder
     [void]$sb.Append(@"
 <!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -2164,9 +2165,18 @@ function New-Relatorio {
 <style>
 body{font-family:"Segoe UI",Roboto,Arial,sans-serif;background:#f3f5f8;color:#1d2330;margin:0;padding:24px}
 .box{max-width:1080px;margin:0 auto}
-h1{margin:0 0 4px;font-size:26px}h2{font-size:18px;margin:28px 0 10px;border-bottom:2px solid #dde2e8;padding-bottom:6px}
-.sub{color:#5b6573;font-size:14px}
-.ver{padding:16px 20px;border-radius:10px;font-size:20px;font-weight:600;margin:18px 0;color:#fff}
+.cab{display:flex;justify-content:space-between;align-items:center;background:#2f5fd0;color:#fff;border-radius:12px;padding:16px 22px}
+.cab h1{margin:0;font-size:24px}.cab .marca{font-size:12px;opacity:.9;margin-top:2px}
+.cab .meta{text-align:right;font-size:12.5px;line-height:1.5;opacity:.97}
+h2{font-size:18px;margin:28px 0 10px;border-bottom:2px solid #dde2e8;padding-bottom:6px}
+.resumo{display:flex;gap:12px;margin:16px 0;flex-wrap:wrap}
+.card{flex:1;min-width:120px;background:#fff;border-radius:10px;padding:12px 14px;box-shadow:0 1px 2px rgba(0,0,0,.06);border-top:3px solid #c9ced6}
+.card .n{font-size:26px;font-weight:700;line-height:1}.card .l{font-size:12px;color:#5b6573;margin-top:4px}
+.card.c{border-top-color:#c62828}.card.c .n{color:#c62828}
+.card.a{border-top-color:#e08a00}.card.a .n{color:#e08a00}
+.card.o{border-top-color:#2e7d32}.card.o .n{color:#2e7d32}
+.card.i{border-top-color:#2f6fdb}.card.i .n{color:#2f6fdb;font-size:18px;padding-top:4px}
+.ver{padding:16px 20px;border-radius:10px;font-size:20px;font-weight:600;margin:14px 0;color:#fff}
 .ver.crit{background:#c62828}.ver.aten{background:#e08a00}.ver.ok{background:#2e7d32}
 table{width:100%;border-collapse:collapse;background:#fff;border-radius:8px;overflow:hidden;font-size:14px;box-shadow:0 1px 2px rgba(0,0,0,.06)}
 th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #eceff3;vertical-align:top}th{background:#e9edf2;font-weight:600}
@@ -2181,9 +2191,16 @@ ul.conc{padding:0}
 .pf b{font-size:28px;letter-spacing:2px}.pf.ok{background:#2e7d32}.pf.crit{background:#c62828}.pf.aten{background:#e08a00}
 .barra{height:8px;background:#e6e9ee;border-radius:4px;margin:2px 0 4px;overflow:hidden}.barra div{height:100%}
 .nota{font-size:12px;color:#6b7480;margin-top:24px}
+@media print{body{background:#fff;padding:0}.card,table{box-shadow:none}.cab{-webkit-print-color-adjust:exact;print-color-adjust:exact}h2{page-break-after:avoid}tr{page-break-inside:avoid}}
 </style></head><body><div class="box">
-<h1>Relatório DiagPC</h1>
-<div class="sub">$(HtmlEnc $script:Inv['Computador']) &middot; $(Get-Date -Format 'dd/MM/yyyy HH:mm') &middot; duração $dur &middot; modo $(HtmlEnc $Modo)</div>
+<div class="cab"><div><h1>Relatório de diagnóstico</h1><div class="marca">DiagPC $VersaoDiag · por Danilo Américo</div></div>
+<div class="meta">$(HtmlEnc $script:Inv['Computador'])<br>$(Get-Date -Format 'dd/MM/yyyy HH:mm') · duração $dur · modo $(HtmlEnc $Modo)</div></div>
+<div class="resumo">
+<div class="card c"><div class="n">$nCrit</div><div class="l">Crítico(s)</div></div>
+<div class="card a"><div class="n">$nAt</div><div class="l">Atenção</div></div>
+<div class="card o"><div class="n">$nOk</div><div class="l">OK</div></div>
+<div class="card i"><div class="n">$dur</div><div class="l">Duração do teste</div></div>
+</div>
 <div class="ver $vcls">$(HtmlEnc $veredito)</div>
 $(Get-HtmlPassFail)
 <h2>Conclusão / prováveis causas</h2><ul class="conc">
@@ -3199,37 +3216,62 @@ function New-Laudo([hashtable]$dados) {
     $nC = @($script:Achados | Where-Object Nivel -eq 'CRITICO').Count; $nA = @($script:Achados | Where-Object Nivel -eq 'ATENCAO').Count
     $ger = $(if ($nC) { 'Foram encontrados problemas que exigem reparo.' } elseif ($nA) { 'Equipamento funcional, com pontos de atenção.' } else { 'Nenhum problema de hardware encontrado nos testes.' })
     $corGer = $(if ($nC) { '#c62828' } elseif ($nA) { '#b26a00' } else { '#2e7d32' })
+    $verGer = $(if ($nC) { 'REPROVADO' } elseif ($nA) { 'APROVADO COM RESSALVAS' } else { 'APROVADO' })
+    $uuidPc = (Get-UuidPc)
     $sb = New-Object Text.StringBuilder
     [void]$sb.Append(@"
 <!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>Laudo técnico</title>
 <style>
-@page{size:A4;margin:14mm 14mm 16mm}
-body{font-family:"Segoe UI",Arial,sans-serif;color:#1d2330;font-size:11pt;margin:0}
-.top{display:flex;justify-content:space-between;align-items:center;border-bottom:3px solid #2f5fd0;padding-bottom:10px}
-.top img{max-height:60px;max-width:200px}
-.emp{text-align:right;font-size:10pt;color:#444;line-height:1.4}
-h1{font-size:18pt;margin:16px 0 4px}h2{font-size:12.5pt;margin:18px 0 6px;color:#2f5fd0}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:4px 24px;font-size:10.5pt}
+@page{size:A4;margin:12mm 14mm 14mm}
+*{box-sizing:border-box}
+body{font-family:"Segoe UI",Arial,sans-serif;color:#1d2330;font-size:10.5pt;margin:0;line-height:1.45}
+.faixa{display:flex;justify-content:space-between;align-items:center;background:#2f5fd0;color:#fff;border-radius:10px;padding:14px 18px}
+.faixa .marca{display:flex;align-items:center;gap:12px}
+.faixa img{max-height:52px;max-width:180px;background:#fff;border-radius:6px;padding:3px}
+.faixa .nome{font-size:15pt;font-weight:700;line-height:1.2}
+.faixa .emp{text-align:right;font-size:9pt;line-height:1.5;opacity:.95}
+.doc{display:flex;justify-content:space-between;align-items:flex-end;margin:16px 0 4px;border-bottom:2px solid #dde3ec;padding-bottom:6px}
+h1{font-size:17pt;margin:0;color:#1d2330}
+.osbox{text-align:right;font-size:9.5pt;color:#555}
+.osbox b{color:#2f5fd0;font-size:11pt}
+h2{font-size:12pt;margin:18px 0 6px;color:#2f5fd0;border-left:4px solid #2f5fd0;padding-left:8px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:3px 24px;font-size:10pt;margin-top:10px}
+.grid div{padding:3px 0;border-bottom:1px dotted #e3e6ea}
 .grid b{color:#555;font-weight:600}
-.ger{padding:10px 14px;border-radius:8px;color:#fff;font-weight:600;margin-top:10px}
-table{width:100%;border-collapse:collapse;font-size:10pt}td,th{border-bottom:1px solid #e3e6ea;padding:5px 6px;text-align:left;vertical-align:top}
-th{background:#f1f3f7}
-.tag{font-weight:700;font-size:9pt}
-.pf{display:inline-block;padding:2px 10px;border-radius:5px;color:#fff;font-weight:700}
-.ass{margin-top:46px;display:flex;justify-content:space-between;gap:40px}.ass div{flex:1;border-top:1px solid #333;padding-top:4px;text-align:center;font-size:10pt}
-.rod{margin-top:20px;font-size:8.5pt;color:#888;text-align:center}
+.ver{margin-top:14px;border-radius:10px;overflow:hidden;border:1px solid #e3e6ea}
+.ver .cab{display:flex;align-items:center;gap:14px;padding:12px 16px;color:#fff}
+.ver .sel{font-size:15pt;font-weight:800;letter-spacing:.5px}
+.ver .txt{font-size:10.5pt;opacity:.97}
+.ver .chips{display:flex;gap:8px;padding:8px 16px;background:#f7f9fc;font-size:9.5pt}
+.ver .chip{padding:2px 10px;border-radius:12px;font-weight:700}
+.chip.c{background:#fde8e8;color:#c62828}.chip.a{background:#fbf1df;color:#b26a00}.chip.o{background:#e6f4ea;color:#2e7d32}
+table{width:100%;border-collapse:collapse;font-size:9.5pt;margin-top:4px}
+td,th{border-bottom:1px solid #e3e6ea;padding:5px 7px;text-align:left;vertical-align:top}
+th{background:#eef2f9;font-weight:600;color:#33445c}
+.tag{font-weight:700;font-size:8.5pt}
+.pf{display:inline-block;padding:2px 10px;border-radius:12px;color:#fff;font-weight:700;font-size:8.5pt}
+.saude{display:inline-block;padding:2px 9px;border-radius:12px;font-weight:700;font-size:8.5pt}
+ul{margin:6px 0;padding-left:20px}li{margin:3px 0}
+.disc{margin-top:14px;font-size:8.5pt;color:#667;background:#f7f9fc;border:1px solid #eceff3;border-radius:8px;padding:8px 12px}
+.ass{margin-top:40px;display:flex;justify-content:space-between;gap:40px}
+.ass div{flex:1;border-top:1px solid #333;padding-top:4px;text-align:center;font-size:9.5pt}
+.rod{margin-top:16px;font-size:8pt;color:#99a;text-align:center;border-top:1px solid #eceff3;padding-top:8px}
 </style></head><body>
-<div class="top"><div>$(if ($logo) { "<img src='$logo' alt='logo'>" } else { "<div style='font-size:16pt;font-weight:700'>$(HtmlEnc $cfg.EmpresaNome)</div>" })</div>
+<div class="faixa">
+<div class="marca">$(if ($logo) { "<img src='$logo' alt='logo'>" } else { "<div class='nome'>$(HtmlEnc $cfg.EmpresaNome)</div>" })</div>
 <div class="emp"><b>$(HtmlEnc $cfg.EmpresaNome)</b><br>$(HtmlEnc $cfg.EmpresaTelefone)<br>$(HtmlEnc $cfg.EmpresaEndereco)</div></div>
-<h1>Laudo técnico de diagnóstico</h1>
+<div class="doc"><h1>Laudo técnico de diagnóstico</h1>
+<div class="osbox">Nº da OS<br><b>$(HtmlEnc $(if ($dados.OS) { $dados.OS } else { '—' }))</b><br>$(Get-Date -Format 'dd/MM/yyyy HH:mm')</div></div>
 <div class="grid">
 <div><b>Cliente:</b> $(HtmlEnc $dados.Cliente)</div><div><b>Telefone:</b> $(HtmlEnc $dados.Telefone)</div>
-<div><b>Nº da OS:</b> $(HtmlEnc $dados.OS)</div><div><b>Data:</b> $(Get-Date -Format 'dd/MM/yyyy HH:mm')</div>
 <div><b>Equipamento:</b> $(HtmlEnc $dados.Equipamento)</div><div><b>Técnico:</b> $(HtmlEnc $cfg.Tecnico)</div>
 <div><b>Processador:</b> $(HtmlEnc ([string]$script:Inv['Processador']))</div><div><b>Memória:</b> $(HtmlEnc ([string]$script:Inv['Memória RAM']))</div>
 <div><b>Vídeo:</b> $(HtmlEnc ([string]$script:Inv['Placa(s) de vídeo']))</div><div><b>Sistema:</b> $(HtmlEnc ([string]$script:Inv['Windows']))</div>
 </div>
-<div class="ger" style="background:$corGer">Resultado geral: $(HtmlEnc $ger)</div>
+<div class="ver">
+<div class="cab" style="background:$corGer"><span class="sel">$verGer</span><span class="txt">$(HtmlEnc $ger)</span></div>
+<div class="chips"><span class="chip c">$nC problema(s) crítico(s)</span><span class="chip a">$nA ponto(s) de atenção</span><span class="chip o">$(@($script:PassFail.Values | Where-Object { $_.Resultado -eq 'PASS' }).Count) teste(s) PASS</span></div>
+</div>
 "@)
     if ($script:PassFail.Count) {
         [void]$sb.Append('<h2>Testes com resultado PASS/FAIL</h2><table><tr><th>Teste</th><th>Resultado</th><th>Detalhe</th></tr>')
@@ -3247,15 +3289,19 @@ th{background:#f1f3f7}
     $disc = @($script:Discos | Where-Object { $null -ne $_.SaudePct })
     if ($disc.Count) {
         [void]$sb.Append('<h2>Armazenamento</h2><table><tr><th>Disco</th><th>Saúde</th><th>Tipo</th><th>Tamanho</th></tr>')
-        foreach ($d in $disc) { [void]$sb.Append(("<tr><td>{0}</td><td>{1}% ({2})</td><td>{3}</td><td>{4}</td></tr>" -f (HtmlEnc $d.Disco), $d.SaudePct, $d.SaudeRotulo, $d.Tipo, $d.Tamanho)) }
+        foreach ($d in $disc) {
+            $cs = $(if ($d.SaudePct -ge 90) { '#e6f4ea;color:#2e7d32' } elseif ($d.SaudePct -ge 50) { '#fbf1df;color:#b26a00' } else { '#fde8e8;color:#c62828' })
+            [void]$sb.Append(("<tr><td>{0}</td><td><span class='saude' style='background:{1}'>{2}% · {3}</span></td><td>{4}</td><td>{5}</td></tr>" -f (HtmlEnc $d.Disco), $cs, $d.SaudePct, (HtmlEnc $d.SaudeRotulo), (HtmlEnc $d.Tipo), (HtmlEnc $d.Tamanho)))
+        }
         [void]$sb.Append('</table>')
     }
     [void]$sb.Append('<h2>Diagnóstico e recomendações</h2><ul>')
     foreach ($c in $script:Conclusoes) { [void]$sb.Append("<li>$(HtmlEnc $c)</li>") }
     [void]$sb.Append('</ul>')
     if ($dados.Obs) { [void]$sb.Append("<h2>Observações do técnico</h2><div style='white-space:pre-line'>$(HtmlEnc $dados.Obs)</div>") }
+    [void]$sb.Append("<div class='disc'>Este laudo reflete o estado do equipamento durante os testes automatizados realizados em $(Get-Date -Format 'dd/MM/yyyy'). Defeitos intermitentes podem não se manifestar na janela de teste. O teste de RAM cobre a memória livre do Windows; para varredura completa use MemTest86. A saúde dos discos é estimada a partir dos atributos SMART (smartmontools) e não garante contra falhas súbitas. Recomenda-se backup dos dados antes de qualquer intervenção.</div>")
     [void]$sb.Append("<div class='ass'><div>$(HtmlEnc $cfg.Tecnico)<br>Técnico responsável</div><div>$(HtmlEnc $dados.Cliente)<br>Cliente</div></div>")
-    [void]$sb.Append("<div class='rod'>Gerado pelo DiagPC $VersaoDiag em $(Get-Date -Format 'dd/MM/yyyy HH:mm') · testes de hardware automatizados (temperaturas, memória, disco, vídeo e registros do Windows).</div></body></html>")
+    [void]$sb.Append("<div class='rod'>Gerado pelo DiagPC $VersaoDiag em $(Get-Date -Format 'dd/MM/yyyy HH:mm') · testes automatizados de temperatura, memória, disco, vídeo e registros do Windows.<br>Identificador de verificação: $(HtmlEnc $uuidPc) · documento gerado automaticamente.</div></body></html>")
     $html = Join-Path $script:PastaRel 'laudo.html'
     Set-Content -Path $html -Value $sb.ToString() -Encoding UTF8
     $pdf = Join-Path $script:PastaRel ('Laudo_{0}_{1:yyyy-MM-dd}.pdf' -f (($dados.Cliente -replace '[^\w\- ]', '').Trim() -replace '\s+', '_'), (Get-Date))
