@@ -37,6 +37,7 @@ Para usar no pendrive, baixe o repositório (Code > Download ZIP) e clique duas 
 | Só placa de vídeo – VRAM gradual | ~8 min | enche a VRAM aos poucos e registra onde a placa trava |
 | Só placa de vídeo – Completo | ~20 min | VRAM + estresse da GPU |
 | Modo vigia | horas | só monitora (sem estresse) e registra o que acontecia quando o PC travou |
+| Simular uso | 2 h ou mais | ciclos de navegação, vídeo, escritório, jogo leve, picos e ocioso; pega congelamentos e diz em qual situação o defeito aparece |
 
 Na interface: botões **Pular etapa** e **Parar** (gera relatório parcial). No console: tecla **P** pula a etapa e **Ctrl+C** interrompe.
 

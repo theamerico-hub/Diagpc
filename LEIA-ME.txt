@@ -16,6 +16,7 @@ Pelo pendrive:
    [4] Só diagnóstico ~2 min (logs, SMART e inventário, sem estresse)
    [5] Só placa de vídeo: "Só VRAM" (~10 min, PASS/FAIL), "VRAM gradual" (~8 min) ou "Completo" (~20 min)
    [6] Modo vigia: monitora por horas e registra o que acontecia quando o PC travou
+   [7] Simular uso: horas de navegação, vídeo, escritório, picos e ocioso
    Extras: Padrão (como antes) ou Tudo: tensões e ventoinhas, CPU pesado (AVX2), latência,
    PCIe/XMP/overclock, SSD 4K, RAM completa no boot, bateria real, antes e depois.
    Depois do teste: botão "Laudo PDF" (dados da empresa em Configurações).

@@ -27,7 +27,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Rapido', 'Completo', 'Diagnostico', 'Personalizado', 'PlacaVideo', 'Vigia')]
+    [ValidateSet('Rapido', 'Completo', 'Diagnostico', 'Personalizado', 'PlacaVideo', 'Vigia', 'Uso')]
     [string]$Modo,
     [ValidateRange(2, 1440)]
     [int]$Minutos,
@@ -47,7 +47,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
-$VersaoDiag = '2.0.3'
+$VersaoDiag = '2.0.4'
 
 # ---------------------------------------------------------------------------
 #  Administrador
@@ -496,9 +496,64 @@ public static class DiagProc {
     public static bool Exited { get { try { return _p == null || _p.HasExited; } catch { return true; } } }
     public static int Pid { get { try { return (_p != null && !_p.HasExited) ? _p.Id : 0; } catch { return 0; } } }
 }
+
+public static class DiagUso {
+    // Detector de congelamento: um relógio que deveria bater a cada 100 ms. Cada atraso >= 1,5 s vira "ticks|ms" na fila.
+    public static System.Collections.Concurrent.ConcurrentQueue<string> Gaps = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    static volatile bool _cong, _esc;
+    static Thread _tc, _te;
+    public static void StartCongelamento() {
+        _cong = true;
+        _tc = new Thread(() => {
+            Stopwatch sw = Stopwatch.StartNew(); long ant = sw.ElapsedMilliseconds;
+            while (_cong) {
+                Thread.Sleep(100);
+                long agora = sw.ElapsedMilliseconds, gap = agora - ant - 100; ant = agora;
+                if (gap >= 1500) Gaps.Enqueue(DateTime.Now.AddMilliseconds(-gap).Ticks + "|" + gap);
+            }
+        });
+        _tc.IsBackground = true; _tc.Priority = ThreadPriority.Highest; _tc.Start();
+    }
+    public static void StopCongelamento() { _cong = false; }
+    // Cena "Escritório": compactar, copiar arquivos e picos curtos em 1-2 núcleos
+    public static void StartEscritorio() {
+        _esc = true;
+        _te = new Thread(() => {
+            Random r = new Random();
+            string pasta = Path.Combine(Path.GetTempPath(), "diagpc_uso");
+            try { Directory.CreateDirectory(pasta); } catch { }
+            byte[] bloco = new byte[4 << 20];
+            while (_esc) {
+                try {
+                    int op = r.Next(3);
+                    if (op == 0) {
+                        for (int i = 0; i < bloco.Length; i++) bloco[i] = (byte)(r.Next(16) + (i % 64 == 0 ? r.Next(200) : 0));
+                        using (MemoryStream m = new MemoryStream())
+                            for (int k = 0; k < 8 && _esc; k++) using (System.IO.Compression.DeflateStream d = new System.IO.Compression.DeflateStream(m, System.IO.Compression.CompressionMode.Compress, true)) d.Write(bloco, 0, bloco.Length);
+                    } else if (op == 1) {
+                        string a = Path.Combine(pasta, "origem.bin"), c = Path.Combine(pasta, "copia.bin");
+                        r.NextBytes(bloco);
+                        using (FileStream f = new FileStream(a, FileMode.Create)) for (int k = 0; k < 48 && _esc; k++) f.Write(bloco, 0, bloco.Length);
+                        File.Copy(a, c, true); File.Delete(a); File.Delete(c);
+                    } else {
+                        int n = 1 + r.Next(2); DateTime fim = DateTime.Now.AddSeconds(3 + r.Next(8));
+                        Thread[] ts = new Thread[n];
+                        for (int i = 0; i < n; i++) { ts[i] = new Thread(() => { double x = 1; while (DateTime.Now < fim && _esc) for (int j = 0; j < 100000; j++) x = Math.Sqrt(x * 1.000001 + j); }); ts[i].IsBackground = true; ts[i].Start(); }
+                        foreach (Thread t in ts) t.Join();
+                    }
+                } catch { }
+                int esp = 10 + r.Next(30);
+                for (int s = 0; s < esp && _esc; s++) Thread.Sleep(100);
+            }
+            try { Directory.Delete(pasta, true); } catch { }
+        });
+        _te.IsBackground = true; _te.Start();
+    }
+    public static void StopEscritorio() { _esc = false; if (_te != null) try { _te.Join(15000); } catch { } }
+}
 '@
 
-if (-not ('DiagCpu' -as [type])) {
+if (-not ('DiagUso' -as [type])) {
     try { Add-Type -TypeDefinition $CodigoCSharp -Language CSharp -ErrorAction Stop }
     catch {
         Write-Host "Erro ao compilar o módulo de testes: $($_.Exception.Message)" -ForegroundColor Red
@@ -550,6 +605,73 @@ if(!gl){fail('WebGL indisponivel (driver de video?)');}else{
    o.textContent='DiagPC - teste de placa de video | '+fps.toFixed(0)+' FPS | carga '+n+' | restante '+fmt(rest)+' | Alt+Tab mostra o console';}
   requestAnimationFrame(frame);}
  requestAnimationFrame(frame);}
+</script></body></html>
+'@
+
+# ---------------------------------------------------------------------------
+#  Página das cenas do modo "Simular uso" (navegação, vídeo, jogo leve, picos)
+# ---------------------------------------------------------------------------
+$UsoHtml = @'
+<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8"><title>DiagPC Uso</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:#101318;color:#e6e9ef;font-family:"Segoe UI",Arial,sans-serif;overflow:hidden}
+#barra{position:fixed;top:0;left:0;right:0;height:38px;background:#171b22;display:flex;align-items:center;gap:12px;padding:0 16px;font-size:13px;z-index:5;border-bottom:1px solid #262c36}
+#barra b{color:#7aa2ff}#barra span{color:#8b94a3}
+#pag{position:absolute;top:38px;left:0;right:0;bottom:0;overflow-y:auto;padding:24px 8%}
+.card{background:#1a1f27;border-radius:12px;padding:18px;margin:0 0 18px;display:flex;gap:18px;align-items:center;box-shadow:0 2px 6px rgba(0,0,0,.3);animation:ent .6s ease}
+.card canvas{border-radius:8px;flex:none}
+.card h3{margin:0 0 6px;font-size:18px}.card p{margin:0;color:#aab2bf;line-height:1.5;font-size:14px}
+@keyframes ent{from{opacity:0;transform:translateY(20px)}to{opacity:1;transform:none}}
+.giro{width:46px;height:46px;border-radius:50%;border:5px solid #2a3140;border-top-color:#4f7cff;animation:g 1s linear infinite;flex:none}
+@keyframes g{to{transform:rotate(360deg)}}
+video,#gl{position:absolute;top:38px;left:0;width:100%;height:calc(100% - 38px);object-fit:contain;background:#000;display:none}
+</style></head><body>
+<div id="barra"><b>DiagPC</b><span id="cena">simulando uso</span><span id="info"></span></div>
+<div id="pag"></div>
+<video id="vid" src="uso.mp4" muted loop playsinline></video>
+<canvas id="gl"></canvas>
+<script>
+var q={};location.search.substring(1).split('&').forEach(function(p){var k=p.split('=');q[k[0]]=decodeURIComponent(k[1]||'')});
+var cena=q.cena||'nav',nomes={nav:'Navegação',video:'Vídeo',jogo:'Jogo leve',picos:'Picos'};
+var lost=false,fps=0,fr=0,t0=performance.now(),extra='';
+document.getElementById('cena').textContent='Simulando uso: '+(nomes[cena]||cena);
+function titulo(){if(!lost)document.title='DiagPC Uso cena='+cena+' fps='+fps.toFixed(0)+extra;}
+function fail(m){lost=true;document.title='DiagPC Uso FALHA '+m;document.getElementById('info').textContent='FALHA: '+m;}
+function conta(){fr++;var n=performance.now();if(n-t0>=1000){fps=fr*1000/(n-t0);fr=0;t0=n;titulo();}}
+var pal=['Notícias','Receitas','Esportes','Tecnologia','Viagens','Música','Ciência','Economia','Cinema','Games'];
+var txt='Lorem ipsum dolor sit amet, consectetur adipiscing elit. Integer posuere erat a ante venenatis dapibus posuere velit aliquet. Donec ullamcorper nulla non metus auctor fringilla. Maecenas faucibus mollis interdum. Cras mattis consectetur purus sit amet fermentum. ';
+function imagem(c){var x=c.getContext('2d'),w=c.width,h=c.height,g=x.createLinearGradient(0,0,w,h);
+ g.addColorStop(0,'hsl('+(Math.random()*360|0)+',60%,45%)');g.addColorStop(1,'hsl('+(Math.random()*360|0)+',60%,25%)');x.fillStyle=g;x.fillRect(0,0,w,h);
+ for(var i=0;i<400;i++){x.fillStyle='hsla('+(Math.random()*360|0)+',70%,60%,.25)';x.beginPath();x.arc(Math.random()*w,Math.random()*h,Math.random()*30,0,7);x.fill();}}
+function novaPagina(){var p=document.getElementById('pag');p.innerHTML='';p.scrollTop=0;
+ for(var i=0;i<14;i++){var d=document.createElement('div');d.className='card';var c=document.createElement('canvas');c.width=360;c.height=200;imagem(c);
+  var t=document.createElement('div');t.innerHTML='<h3>'+pal[Math.random()*pal.length|0]+': artigo '+(Math.random()*9000+1000|0)+'</h3><p>'+txt.repeat(1+(Math.random()*3|0))+'</p>';
+  d.appendChild(c);d.appendChild(t);if(i%5==2){var s=document.createElement('div');s.className='giro';d.appendChild(s);}p.appendChild(d);}
+ var arr=[];for(var k=0;k<200000;k++)arr.push({id:k,v:Math.random()});arr.sort(function(a,b){return a.v-b.v});}
+function nav(){novaPagina();var p=document.getElementById('pag'),v=0;setInterval(novaPagina,12000);
+ (function rola(){v+=0.06;p.scrollTop+=Math.max(0,Math.sin(v))*6;conta();requestAnimationFrame(rola)})();}
+function video(){var v=document.getElementById('vid');v.style.display='block';v.play().catch(function(e){fail('video '+e.message)});
+ v.addEventListener('error',function(){fail('video nao reproduz')});
+ (function f(){conta();if(v.getVideoPlaybackQuality){var qq=v.getVideoPlaybackQuality();extra=' perdidos='+qq.droppedVideoFrames;}requestAnimationFrame(f)})();}
+var FS='precision highp float;uniform float t;uniform vec2 r;uniform float pes;'+
+'void main(){vec2 p=(gl_FragCoord.xy*2.0-r)/r.y;vec3 c=vec3(0);float n=pes;'+
+'for(float i=0.0;i<160.0;i++){if(i>=n)break;vec2 q=p+vec2(sin(t*.7+i*.37),cos(t*.5+i*.21))*.6;float d=length(q);c+=vec3(.5+.5*sin(i*.1+t),.5+.5*sin(i*.13+1.),.5+.5*sin(i*.17+2.))*.004/(d*d+.002);}'+
+'gl_FragColor=vec4(1.0-exp(-c),1.0);}';
+function gl3d(){var c=document.getElementById('gl');c.style.display='block';var g=c.getContext('webgl',{powerPreference:'high-performance'});
+ if(!g){fail('sem WebGL');return;}
+ c.addEventListener('webglcontextlost',function(e){e.preventDefault();fail('contexto WebGL perdido (driver de video reiniciou)')});
+ function sh(tp,s){var o=g.createShader(tp);g.shaderSource(o,s);g.compileShader(o);return o}
+ var pr=g.createProgram();g.attachShader(pr,sh(g.VERTEX_SHADER,'attribute vec2 a;void main(){gl_Position=vec4(a,0,1);}'));g.attachShader(pr,sh(g.FRAGMENT_SHADER,FS));g.linkProgram(pr);g.useProgram(pr);
+ var b=g.createBuffer();g.bindBuffer(g.ARRAY_BUFFER,b);g.bufferData(g.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),g.STATIC_DRAW);
+ var a=g.getAttribLocation(pr,'a');g.enableVertexAttribArray(a);g.vertexAttribPointer(a,2,g.FLOAT,false,0,0);
+ var ut=g.getUniformLocation(pr,'t'),ur=g.getUniformLocation(pr,'r'),up=g.getUniformLocation(pr,'pes'),ini=performance.now();
+ (function f(){if(lost)return;var w=c.clientWidth,h=c.clientHeight;if(c.width!=w||c.height!=h){c.width=w;c.height=h;}
+  var s=(performance.now()-ini)/1000,peso=40;
+  if(cena=='picos'){var ciclo=s%60;peso=ciclo<20?160:8;extra=ciclo<20?' fase=pico':' fase=calmo';}
+  g.viewport(0,0,w,h);g.uniform1f(ut,s);g.uniform2f(ur,w,h);g.uniform1f(up,peso);g.drawArrays(g.TRIANGLES,0,3);conta();requestAnimationFrame(f)})();}
+if(cena=='nav')nav();else if(cena=='video')video();else gl3d();
+titulo();
 </script></body></html>
 '@
 
@@ -848,6 +970,7 @@ function Test-ExecucaoAnterior {
     if ($boot -gt $ultima) {
         $kp = Get-Eventos 'System' 'Microsoft-Windows-Kernel-Power' @(41) $ultima.AddMinutes(-2)
         $script:Flags.DesligouNoTeste = $true
+        $script:Flags.FaseDesligou = "$($e.Fase)"
         $script:Flags.TempAoDesligar = (Get-Max $e.CpuTemp $e.GpuTemp)
         $script:Flags.QuenteAoDesligar = (($null -ne $e.CpuTemp -and $e.CpuTemp -ge $LIM.CpuAtencao) -or ($null -ne $e.GpuTemp -and $e.GpuTemp -ge $LIM.GpuAtencao))
         if ($kp.Count) {
@@ -2078,6 +2201,8 @@ function Get-Conclusoes {
     $quente = $F.CpuQuente -or $F.GpuQuente
     if ($F.DesligouNoTeste) {
         if ($F.QuenteAoDesligar) { $C.Add("O PC desligou durante o teste anterior com temperatura alta ($(Fmt $F.TempAoDesligar '°C')): SUPERAQUECIMENTO é a causa mais provável. Limpeza completa, pasta térmica nova e conferir coolers.") }
+        elseif ($F.FaseDesligou -eq 'Uso: Picos') { $C.Add('O PC desligou no uso simulado bem nos PICOS de carga, sem temperatura alta: forte suspeita de FONTE (não aguenta a subida brusca de consumo) ou VRM da placa-mãe.') }
+        elseif ($F.FaseDesligou -eq 'Uso: Ocioso') { $C.Add('O PC desligou/reiniciou no uso simulado com o PC OCIOSO: suspeite de estados de economia de energia (C-States), BIOS/chipset desatualizados ou fonte com problema em carga baixa.') }
         else { $C.Add('O PC desligou durante o teste anterior SEM temperatura alta: forte suspeita de FONTE (fraca, defeituosa ou genérica), alimentação (tomada/estabilizador/filtro) ou placa-mãe/VRM.') }
     }
     if ($F.Desligamentos -and $F.DesligSemTela) {
@@ -2086,6 +2211,7 @@ function Get-Conclusoes {
         elseif (-not @($script:Fases | Where-Object { $_.Nome -match 'Estresse|combinado' }).Count) { $C.Add('Há desligamentos sem tela azul nos logs, mas nenhum teste de estresse foi feito nesta execução: rode o modo Completo para ver se é superaquecimento ou fonte.') }
         else { $C.Add('Desligamentos sem tela azul, mas as temperaturas ficaram normais e o PC aguentou o teste: verifique fonte (falha intermitente), cabo de força, tomada/estabilizador, botão power e se o usuário está forçando o desligamento depois de travar.') }
     }
+    $cu = Get-ConclusaoUso; if ($cu) { $C.Add($cu) }
     if ($F.RamErros -or $F.BsodRam) { $C.Add('MEMÓRIA RAM suspeita: teste um pente por vez, limpe os contatos (borracha), desative XMP/DOCP na BIOS. Para confirmar, use MemTest86 em pendrive.') }
     if ($F.DiscoErros -or $F.SmartRuim -or $F.BsodDisco) { $C.Add('SSD/HD com problema: faça BACKUP imediatamente e substitua. Em SATA, troque o cabo antes de condenar o disco.') }
     elseif ($F.DiscoAvisos) { $C.Add('Avisos de disco nos logs (resets/retentativas) explicam travamentos de alguns segundos: cabo SATA, firmware do SSD, modo AHCI e saúde do disco.') }
@@ -2215,7 +2341,18 @@ $(Get-HtmlPassFail)
 
     # Etapas
     [void]$sb.Append('<h2>Etapas executadas</h2><table><tr><th>Etapa</th><th>Duração</th><th>Situação</th><th>CPU máx</th><th>CPU carga</th><th>CPU clock</th><th>GPU máx</th><th>GPU carga</th><th>Disco máx</th></tr>')
-    foreach ($f in $script:Fases) {
+    $fasesRel = @($script:Fases)
+    if (@($script:Fases | Where-Object { $_.Nome -like 'Uso: *' }).Count) {
+        $fasesRel = @()
+        foreach ($f in $script:Fases) {
+            if ($f.Nome -notlike 'Uso: *') { $fasesRel += $f; continue }
+            if (@($fasesRel | Where-Object { $_.Nome -eq $f.Nome }).Count) { continue }
+            $g = @($script:Fases | Where-Object { $_.Nome -eq $f.Nome })
+            $seg = 0; foreach ($x in $g) { $seg += ($(if ($x.Fim) { $x.Fim } else { Get-Date }) - $x.Inicio).TotalSeconds }
+            $fasesRel += [pscustomobject]@{ Nome = $f.Nome; Inicio = (Get-Date).AddSeconds(-$seg); Fim = Get-Date; Situacao = "$($g.Count)x"; Obs = '' }
+        }
+    }
+    foreach ($f in $fasesRel) {
         $st = Get-StatsFase $f.Nome
         $durF = $(if ($f.Fim) { Format-Duracao ($f.Fim - $f.Inicio).TotalSeconds } else { '--' })
         $sit = HtmlEnc $f.Situacao; if ($f.Obs) { $sit += "<div class='det'>$(HtmlEnc $f.Obs)</div>" }
@@ -2230,6 +2367,16 @@ $(Get-HtmlPassFail)
         [void]$sb.Append("<h2>Temperaturas ao longo do teste</h2><div class='leg'><span><i style='background:#d9363e'></i>CPU °C</span><span><i style='background:#2f6fdb'></i>GPU °C</span><span><i style='background:#c9ced6'></i>Carga da CPU (%)</span></div>$svg")
     }
 
+    if ($script:Modo -eq 'Uso') {
+        [void]$sb.Append('<h2>Uso simulado - ocorrências</h2>')
+        $ocs = @($script:UsoOcorrencias)
+        if (-not $ocs.Count) { [void]$sb.Append("<div class='det'>Nenhum travamento, congelamento ou erro durante o uso simulado.</div>") }
+        else {
+            [void]$sb.Append("<table><tr><th style='width:90px'>Hora</th><th style='width:120px'>Cena</th><th style='width:130px'>Tipo</th><th>Detalhe</th></tr>")
+            foreach ($o in ($ocs | Sort-Object Hora)) { [void]$sb.Append(("<tr><td>{0:dd/MM HH:mm:ss}</td><td>{1}</td><td><span class='tag {2}'>{3}</span></td><td>{4}</td></tr>" -f $o.Hora, (HtmlEnc $o.Cena), $(if ($o.Critica) { 'CRITICO' } else { 'ATENCAO' }), (HtmlEnc $o.Tipo), (HtmlEnc $o.Texto))) }
+            [void]$sb.Append('</table>')
+        }
+    }
     [void]$sb.Append((Get-HtmlAntesDepois))
 
     # Hardware
@@ -2330,6 +2477,7 @@ function Read-MenuConsole {
         Write-Host '   [4] Só diagnóstico ~2 min (logs, SMART, inventário - sem estresse)'
         Write-Host '   [5] Só placa de vídeo     (VRAM, VRAM gradual ou estresse completo)'
         Write-Host '   [6] Modo vigia            (monitora por horas, pega travamento intermitente)'
+        Write-Host '   [7] Simular uso           (horas de navegação, vídeo, escritório, picos e ocioso)'
         Write-Host ''
         $op = Read-Host '   Opção [2]'
         switch ($op) {
@@ -2338,6 +2486,7 @@ function Read-MenuConsole {
             '4' { $script:Modo = 'Diagnostico' }
             '5' { $script:Modo = 'PlacaVideo' }
             '6' { $script:Modo = 'Vigia' }
+            '7' { $script:Modo = 'Uso' }
             default { $script:Modo = 'Completo' }
         }
     }
@@ -2348,8 +2497,8 @@ function Read-MenuConsole {
         $o = Read-Host '   Opção [3]'
         $script:TesteGPU = $(switch ($o) { '1' { 'Vram' } '2' { 'Gradual' } default { 'Completo' } })
     }
-    if ($script:Modo -eq 'Vigia' -and -not $script:Minutos) {
-        $h = Read-Host '   Quantas horas de monitoramento? [2]'
+    if ($script:Modo -in 'Vigia', 'Uso' -and -not $script:Minutos) {
+        $h = Read-Host $(if ($script:Modo -eq 'Uso') { '   Quantas horas de uso simulado? [2]' } else { '   Quantas horas de monitoramento? [2]' })
         $script:MinutosEscolhido = 120; if ($h -match '^\d+([\.,]\d+)?$') { $script:MinutosEscolhido = [int]([double]($h -replace ',', '.') * 60) }
     }
     if ($script:Modo -eq 'Personalizado') {
@@ -2393,6 +2542,7 @@ function Initialize-Plano {
         'Rapido' { if (-not $min) { $min = 10 }; $script:tamDiscoMB = 1024; $script:SemVRAM = $true }
         'Completo' { if (-not $min) { $min = 35 }; $script:tamDiscoMB = 4096 }
         'Diagnostico' { $min = 2; $script:SemCPU = $true; $script:SemRAM = $true; $script:SemDisco = $true; $script:SemGPU = $true; $script:SemVRAM = $true }
+        'Uso' { if (-not $min) { $min = 120 }; $script:SemCPU = $true; $script:SemRAM = $true; $script:SemDisco = $true; $script:SemGPU = $true; $script:SemVRAM = $true }
         'Vigia' { if (-not $min) { $min = 120 }; $script:SemCPU = $true; $script:SemRAM = $true; $script:SemDisco = $true; $script:SemGPU = $true; $script:SemVRAM = $true }
         'PlacaVideo' {
             if (-not $min) { $min = $(switch ($script:TesteGPU) { 'Vram' { 10 } 'Gradual' { 8 } default { 20 } }) }
@@ -2419,12 +2569,13 @@ function Initialize-Plano {
     foreach ($k in $script:pesos.Keys) { $script:tempos[$k] = [int]($orcamento * $script:pesos[$k] / $somaPesos) }
     if ($script:tempos.ContainsKey('VRAM') -and $script:tempos.VRAM -lt 330 -and $script:TesteGPU -ne 'Gradual') { $script:tempos.VRAM = 330 }
     if ($script:Modo -eq 'Vigia') { $script:tempos.Vigia = [Math]::Max(300, $min * 60 - $tempoFixo) }
+    if ($script:Modo -eq 'Uso') { $script:tempos.Uso = [Math]::Max(600, $min * 60 - $tempoFixo) }
     $script:PlanoEtapas = @(Get-ListaEtapas)
     $script:TotalPlanejado = $tempoFixo + $tBat + (($script:tempos.Values | Measure-Object -Sum).Sum)
 
     $planos = @()
     if (-not $script:SemDisco) { $planos += "SSD/HD ($($script:tamDiscoMB) MB)" }
-    foreach ($k in $script:tempos.Keys) { $planos += '{0} {1}' -f @{ RAM = 'RAM'; CPU = 'CPU'; VRAM = 'VRAM'; GPU = 'GPU'; Combo = 'CPU+GPU'; Vigia = 'Vigia' }[$k], (Format-Duracao $script:tempos[$k]) }
+    foreach ($k in $script:tempos.Keys) { $planos += '{0} {1}' -f @{ RAM = 'RAM'; CPU = 'CPU'; VRAM = 'VRAM'; GPU = 'GPU'; Combo = 'CPU+GPU'; Vigia = 'Vigia'; Uso = 'Uso simulado' }[$k], (Format-Duracao $script:tempos[$k]) }
     $ex = @($ExtrasInfo.Keys | Where-Object { $script:ExtrasSel[$_] } | ForEach-Object { $ExtrasInfo[$_].Nome })
     Write-Host ''
     Write-Host "   Modo: $($script:Modo)$(if ($script:Modo -eq 'PlacaVideo') { " ($($script:TesteGPU))" })  |  Testes: $(if ($planos) { $planos -join ', ' } else { 'nenhum estresse' })" -ForegroundColor White
@@ -2443,6 +2594,7 @@ function Reset-Estado {
     $script:Achados = New-Object System.Collections.Generic.List[object]
     $script:Amostras = New-Object System.Collections.Generic.List[object]
     $script:Fases = New-Object System.Collections.Generic.List[object]
+    $script:UsoOcorrencias = New-Object System.Collections.Generic.List[object]
     $script:Eventos = New-Object System.Collections.Generic.List[object]
     $script:Discos = New-Object System.Collections.Generic.List[object]
     $script:Conclusoes = New-Object System.Collections.Generic.List[string]
@@ -2708,6 +2860,9 @@ function Start-Diagnostico {
         Test-Cancelado
         # --- Vigia ---
         if ($Modo -eq 'Vigia') { Start-Etapa 'Vigia'; Invoke-Seguro 'Modo vigia' { Invoke-Vigia $tempos.Vigia }; Stop-Etapa }
+        Test-Cancelado
+        # --- Simular uso ---
+        if ($Modo -eq 'Uso') { Start-Etapa 'Uso'; Invoke-Seguro 'Uso simulado' { Invoke-SimularUso $tempos.Uso }; Stop-Etapa }
 
         Test-Cancelado
         # --- Bateria ---
@@ -2788,7 +2943,7 @@ function Save-Config($o) { try { ($o | ConvertTo-Json) | Set-Content $ArqConfig 
 # ---- Etapas (barra de progresso por etapa) ----
 $NomesEtapa = @{
     Repouso = 'Repouso'; Latencia = 'Latência'; Coleta = 'Logs e SMART'; SSD = 'SSD'; RAM = 'RAM'; CPU = 'CPU'
-    VRAM = 'VRAM'; GPU = 'GPU'; Combo = 'CPU+GPU'; Vigia = 'Vigia'; Bateria = 'Bateria'
+    VRAM = 'VRAM'; GPU = 'GPU'; Combo = 'CPU+GPU'; Vigia = 'Vigia'; Uso = 'Uso simulado'; Bateria = 'Bateria'
 }
 function Start-Etapa([string]$k) {
     $script:EtapaAtual = $k
@@ -3133,6 +3288,183 @@ function Invoke-Vigia([int]$seg) {
     Test-TempCpu $st.CpuTempMax 'durante o modo vigia'
     Test-TempGpu $st 'durante o modo vigia'
     if (-not $script:VigiaVistos.Count) { Add-Achado OK 'Vigia' ('Nenhum travamento ou erro durante {0} de monitoramento' -f (Format-Duracao ((Get-Date) - $script:VigiaDesde).TotalSeconds)) }
+}
+
+# ---- Modo "Simular uso" ----
+$CenasUso = @('Navegação', 'Vídeo', 'Escritório', 'Jogo leve', 'Picos', 'Ocioso')
+$DuracaoCena = @{ 'Navegação' = 180; 'Vídeo' = 180; 'Escritório' = 180; 'Jogo leve' = 180; 'Picos' = 180; 'Ocioso' = 240 }
+
+function Add-OcorrenciaUso([string]$tipo, [string]$texto, [bool]$critica, $hora = $null) {
+    if (-not $hora) { $hora = Get-Date }
+    $o = [pscustomobject]@{ Hora = $hora; Cena = $script:CenaUso; Tipo = $tipo; Texto = $texto; Critica = $critica }
+    $script:UsoOcorrencias.Add($o)
+    $n = $script:UsoOcorrencias.Count
+    $linha = '{0:HH:mm:ss} - {1} (durante {2})' -f $hora, $texto, $o.Cena
+    if ($n -eq 31) { Add-Achado INFO 'Uso simulado' 'Muitas ocorrências: as próximas aparecem só no relatório (seção Uso simulado)'; return }
+    if ($n -gt 31) { Write-Host "   $linha" -ForegroundColor $(if ($critica) { 'Red' } else { 'Yellow' }); return }
+    Add-Achado $(if ($critica) { 'CRITICO' } else { 'ATENCAO' }) 'Uso simulado' $linha ''
+}
+
+function Read-CongelamentosUso {
+    $item = $null
+    while ([DiagUso]::Gaps.TryDequeue([ref]$item)) {
+        $p = $item -split '\|'
+        $hora = New-Object DateTime ([long]$p[0]); $ms = [double]$p[1]
+        $u = $(if ($script:Amostras.Count) { $script:Amostras[$script:Amostras.Count - 1] } else { $null })
+        $leit = $(if ($u) { ' - CPU {0}, GPU {1}' -f (Fmt $u.CpuTemp '°C'), (Fmt $u.GpuTemp '°C') } else { '' })
+        Add-OcorrenciaUso 'Congelamento' ('Windows congelou por {0:N1} s{1}' -f ($ms / 1000), $leit) ($ms -ge 5000) $hora
+    }
+}
+
+function Start-UsoNavegador([string]$cena) {
+    $nav = Find-Navegador
+    if (-not $nav) { return $false }
+    $pasta = Join-Path $env:TEMP 'diagpc_uso_pag'
+    New-Item -ItemType Directory -Path $pasta -Force | Out-Null
+    $html = Join-Path $pasta 'uso.html'
+    Set-Content -Path $html -Value $UsoHtml -Encoding UTF8
+    $mp4 = Join-Path $pasta 'uso.mp4'
+    if (-not (Test-Path $mp4)) { $f = Get-Ferramenta 'uso.mp4'; if ($f) { Copy-Item $f $mp4 -Force } }
+    $perfil = Join-Path $env:TEMP 'diagpc_navegador'
+    $url = 'file:///' + ($html -replace '\\', '/') + "?cena=$cena"
+    $a = @("--app=`"$url`"", '--start-maximized', '--no-first-run', '--no-default-browser-check', '--autoplay-policy=no-user-gesture-required',
+        "--user-data-dir=`"$perfil`"", '--ignore-gpu-blocklist', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+        '--disable-background-timer-throttling', '--disable-features=CalculateNativeWinOcclusion')
+    $script:GpuFalhaMsg = $null; $script:GpuTitulo = $null
+    Start-Process -FilePath $nav -ArgumentList $a | Out-Null
+    $script:GpuAtivo = $true
+    return $true
+}
+
+function Test-EventosUso {
+    $novos = @()
+    $novos += Get-Eventos 'System' 'Microsoft-Windows-WHEA-Logger' $null $script:UsoDesde
+    $novos += Get-Eventos 'System' 'Display' @(4101) $script:UsoDesde
+    $novos += Get-Eventos 'System' 'disk' @(7, 51, 153) $script:UsoDesde
+    foreach ($pv in 'storahci', 'stornvme') { $novos += Get-Eventos 'System' $pv @(129) $script:UsoDesde }
+    $novos += Get-Eventos 'Application' 'Application Hang' @(1002) $script:UsoDesde
+    foreach ($ev in @($novos | Where-Object { $_ } | Sort-Object TimeCreated)) {
+        $k = "$($ev.RecordId)-$($ev.ProviderName)"
+        if ($script:UsoVistos.ContainsKey($k)) { continue }
+        $script:UsoVistos[$k] = $true
+        $crit = $true
+        switch -Wildcard ($ev.ProviderName) {
+            'Display' { $tipo = 'Driver de vídeo'; $texto = 'driver de vídeo travou e reiniciou' }
+            'Application Hang' { $tipo = 'Programa'; $texto = "programa parou de responder: $(try { $ev.Properties[0].Value } catch { '?' })"; $crit = $false }
+            '*WHEA*' { $tipo = 'WHEA'; $texto = 'erro de hardware (WHEA)' }
+            default { $tipo = 'Disco'; $texto = "erro/reset de disco ($($ev.ProviderName) $($ev.Id))" }
+        }
+        Add-OcorrenciaUso $tipo $texto $crit $ev.TimeCreated
+        Add-Evento $ev 'Durante o uso simulado'
+    }
+}
+
+function Invoke-SimularUso([int]$seg) {
+    $script:UsoDesde = Get-Date
+    $fimTotal = $script:UsoDesde.AddSeconds($seg)
+    $script:UsoVistos = @{}
+    $script:UsoUltEventos = Get-Date
+    $script:UsoCiclo = 0
+    $semNav = -not (Find-Navegador)
+    if ($semNav) { Add-Achado INFO 'Uso simulado' 'Edge/Chrome não encontrado: cenas de navegação, vídeo e jogo leve ficaram de fora' }
+    $threads = [Environment]::ProcessorCount
+    [DiagUso]::StartCongelamento()
+    try {
+        while ((Get-Date) -lt $fimTotal -and -not $script:CancelarSolicitado) {
+            $script:UsoCiclo++
+            $ordem = [System.Collections.Generic.List[string]]@($CenasUso | Sort-Object { Get-Random })
+            if ((Get-Random -Maximum 2) -eq 0) { [void]$ordem.Remove('Ocioso'); $ordem.Insert($ordem.IndexOf('Picos') + 1, 'Ocioso') }
+            foreach ($cena in $ordem) {
+                if ((Get-Date) -ge $fimTotal -or $script:CancelarSolicitado) { break }
+                if ($semNav -and $cena -notin 'Escritório', 'Ocioso', 'Picos') { continue }
+                $dur = [int][Math]::Min($DuracaoCena[$cena], ($fimTotal - (Get-Date)).TotalSeconds)
+                if ($dur -lt 20) { break }
+                $script:CenaUso = $cena
+                $script:UsoIniCena = Get-Date
+                $script:UsoCpuPico = $false
+                $script:UsoFim = $fimTotal
+                $script:UsoSemNav = $semNav
+                Invoke-Fase -Nome "Uso: $cena" -Segundos $dur `
+                    -Iniciar {
+                        switch ($script:CenaUso) {
+                            'Navegação' { [void](Start-UsoNavegador 'nav') }
+                            'Vídeo' { [void](Start-UsoNavegador 'video') }
+                            'Jogo leve' { [void](Start-UsoNavegador 'jogo'); [DiagCpu]::Start([Math]::Max(1, [Math]::Min(2, [int]([Environment]::ProcessorCount / 4)))) }
+                            'Picos' { if (-not $script:UsoSemNav) { [void](Start-UsoNavegador 'picos') } }
+                            'Escritório' { [DiagUso]::StartEscritorio() }
+                        }
+                    } `
+                    -Parar {
+                        if ($script:CenaUso -eq 'Escritório') { [DiagUso]::StopEscritorio() }
+                        try { [DiagCpu]::Stop() } catch {}
+                        if ($script:GpuAtivo) { Stop-GpuStress }
+                        if ($script:GpuFalhaMsg) { Add-OcorrenciaUso 'Falha de vídeo' ('placa de vídeo falhou na página de teste: ' + ($script:GpuFalhaMsg -replace 'DiagPC Uso FALHA ', '')) $true; $script:GpuFalhaMsg = $null }
+                        Read-CongelamentosUso
+                    } `
+                    -Status {
+                        $s = ((Get-Date) - $script:UsoIniCena).TotalSeconds
+                        if ($script:CenaUso -eq 'Picos') {
+                            $deveria = ($s % 60) -lt 20
+                            if ($deveria -and -not $script:UsoCpuPico) { [DiagCpu]::Start([Environment]::ProcessorCount); $script:UsoCpuPico = $true }
+                            elseif (-not $deveria -and $script:UsoCpuPico) { [DiagCpu]::Stop(); $script:UsoCpuPico = $false }
+                        }
+                        Read-CongelamentosUso
+                        if (((Get-Date) - $script:UsoUltEventos).TotalSeconds -ge 60) { $script:UsoUltEventos = Get-Date; try { Test-EventosUso } catch {} }
+                        $det = $(if ($script:CenaUso -eq 'Picos') { if ($script:UsoCpuPico) { ' (pico)' } else { ' (calmo)' } } else { '' })
+                        '{0}{1} · ciclo {2} · {3} ocorrência(s) · total resta {4}' -f $script:CenaUso, $det, $script:UsoCiclo, $script:UsoOcorrencias.Count, (Format-Duracao ([Math]::Max(0, ($script:UsoFim - (Get-Date)).TotalSeconds)))
+                    }
+                $script:PularSolicitado = $false
+            }
+        }
+    } finally {
+        [DiagUso]::StopCongelamento()
+        [DiagUso]::StopEscritorio()
+        try { [DiagCpu]::Stop() } catch {}
+        try { Stop-GpuStress } catch {}
+        Read-CongelamentosUso
+        $script:CenaUso = ''
+    }
+    try { Test-EventosUso } catch {}
+    Test-AvaliacaoUso
+}
+
+function Test-AvaliacaoUso {
+    $tot = ((Get-Date) - $script:UsoDesde).TotalSeconds; $horas = $tot / 3600
+    $script:Inv['Uso simulado'] = '{0} ({1} ciclo(s) de navegação, vídeo, escritório, jogo leve, picos e ocioso)' -f (Format-Duracao $tot), $script:UsoCiclo
+    $a = @($script:Amostras | Where-Object { $_.Fase -like 'Uso: *' })
+    $mc = $a | Where-Object { $null -ne $_.CpuTemp } | Sort-Object CpuTemp -Descending | Select-Object -First 1
+    $mg = $a | Where-Object { $null -ne $_.GpuTemp } | Sort-Object GpuTemp -Descending | Select-Object -First 1
+    if ($mc) { Test-TempCpu $mc.CpuTemp ('no uso simulado (cena {0})' -f $mc.Fase.Substring(5)) }
+    if ($mg) {
+        $hs = @($a | Where-Object { $null -ne $_.GpuHotspot } | ForEach-Object { $_.GpuHotspot })
+        $st = [pscustomobject]@{ GpuTempMax = $mg.GpuTemp; GpuHotspotMax = $(if ($hs.Count) { ($hs | Measure-Object -Maximum).Maximum } else { $null }) }
+        Test-TempGpu $st ('no uso simulado (cena {0})' -f $mg.Fase.Substring(5))
+    }
+    $oc = @($script:UsoOcorrencias)
+    $porCena = [ordered]@{}
+    foreach ($g in ($oc | Group-Object Cena | Sort-Object Count -Descending)) { $porCena[$g.Name] = $g.Count }
+    $script:Flags.UsoCenas = $porCena
+    if (-not $oc.Count) { Add-Achado OK 'Uso simulado' ('{0:N1} h de uso simulado sem travamentos, congelamentos ou erros' -f $horas); return }
+    $congel = @($oc | Where-Object { $_.Tipo -eq 'Congelamento' }).Count
+    $resumo = ($porCena.Keys | ForEach-Object { "$_ $($porCena[$_])x" }) -join ', '
+    Add-Achado $(if (@($oc | Where-Object { $_.Critica }).Count) { 'CRITICO' } else { 'ATENCAO' }) 'Uso simulado' ('{0} ocorrência(s) em {1:N1} h de uso simulado{2}' -f $oc.Count, $horas, $(if ($congel) { " ($congel congelamento(s) do Windows)" } else { '' })) "Por cena: $resumo."
+}
+
+function Get-ConclusaoUso {
+    $c = $script:Flags.UsoCenas
+    if (-not $c -or -not $c.Count) { return $null }
+    $total = 0; foreach ($v in $c.Values) { $total += $v }
+    $pior = @($c.Keys)[0]
+    if ($c[$pior] * 2 -lt $total) { return "Problemas no uso simulado espalhados em várias situações ($((@($c.Keys) | ForEach-Object { "$_ $($c[$_])x" }) -join ', ')): suspeite de software/drivers ou de defeito intermitente geral (RAM, fonte). Compare com os outros testes do relatório." }
+    switch ($pior) {
+        'Picos' { return 'Os problemas aconteceram nos PICOS de carga (CPU e GPU subindo de repente): sinal clássico de FONTE fraca/defeituosa ou VRM da placa-mãe. Teste com outra fonte.' }
+        'Ocioso' { return 'Os problemas aconteceram com o PC OCIOSO: comum em Ryzen e em placas com estados de economia de energia instáveis. Atualize a BIOS e o chipset; teste desativar C-States/Global C-State Control e usar o plano "Equilibrado".' }
+        'Vídeo' { return 'Os problemas aconteceram reproduzindo VÍDEO: driver de vídeo (reinstale com DDU), decodificador da GPU ou extensões/codecs. Se for notebook com duas placas, teste o vídeo integrado.' }
+        'Jogo leve' { return 'Os problemas aconteceram com a placa de vídeo em carga média: driver, temperatura ou GPU instável. Veja as temperaturas da GPU no relatório.' }
+        'Navegação' { return 'Os problemas aconteceram NAVEGANDO: navegador/extensões, aceleração de hardware do navegador, driver de vídeo ou pouca RAM.' }
+        'Escritório' { return 'Os problemas aconteceram em uso de ESCRITÓRIO (cópia de arquivos e compactação): SSD/HD (travadinhas de disco), controladora/cabo SATA ou RAM.' }
+    }
+    return $null
 }
 
 # ---- Antes e depois ----
@@ -3988,6 +4320,7 @@ function Get-ListaEtapas {
     if (-not $script:SemGPU) { $l += 'GPU' }
     if (-not $script:SemCPU -and -not $script:SemGPU) { $l += 'Combo' }
     if ($script:Modo -eq 'Vigia') { $l += 'Vigia' }
+    if ($script:Modo -eq 'Uso') { $l += 'Uso' }
     if ((Test-Extra 'Bateria') -and $script:TemBateria) { $l += 'Bateria' }
     return $l
 }
@@ -4016,14 +4349,14 @@ function Update-GuiOpcoes {
     $pers = ($m -eq 'Personalizado')
     $testes = @($G.ckRam, $G.ckCpu, $G.ckVram, $G.ckGpu, $G.ckDisco)
     foreach ($c in $testes) { $c.Enabled = $pers }
-    $G.nMin.Enabled = ($m -in 'Personalizado', 'PlacaVideo', 'Vigia')
+    $G.nMin.Enabled = ($m -in 'Personalizado', 'PlacaVideo', 'Vigia', 'Uso')
     $marcar = @{
-        Rapido = @(1, 1, 0, 1, 1); Completo = @(1, 1, 1, 1, 1); Diagnostico = @(0, 0, 0, 0, 0); Vigia = @(0, 0, 0, 0, 0)
+        Rapido = @(1, 1, 0, 1, 1); Completo = @(1, 1, 1, 1, 1); Diagnostico = @(0, 0, 0, 0, 0); Vigia = @(0, 0, 0, 0, 0); Uso = @(0, 0, 0, 0, 0)
         PlacaVideo = @(0, 0, 1, $(if ($gs -eq 'Completo') { 1 } else { 0 }), 0)
     }
     if ($marcar.ContainsKey($m)) { for ($i = 0; $i -lt 5; $i++) { $testes[$i].Marcado = [bool]$marcar[$m][$i] } }
     if ($m -ne $G.ultimoModo -or ($m -eq 'PlacaVideo' -and $gs -ne $G.ultimoGpu)) {
-        $min = @{ Rapido = 10; Completo = 35; Diagnostico = 2; Vigia = 120; Personalizado = 45 }[$m]
+        $min = @{ Rapido = 10; Completo = 35; Diagnostico = 2; Vigia = 120; Uso = 120; Personalizado = 45 }[$m]
         if ($m -eq 'PlacaVideo') { $min = @{ Vram = 10; Gradual = 8; Completo = 20 }[$gs] }
         if ($min) { $G.nMin.Value = [Math]::Max($G.nMin.Minimum, [Math]::Min($G.nMin.Maximum, $min)) }
         $G.ultimoModo = $m; $G.ultimoGpu = $gs
@@ -4182,7 +4515,7 @@ function Show-Gui {
     $fm = New-Object Windows.Forms.FlowLayoutPanel; $fm.Dock = 'Fill'; $fm.FlowDirection = 'TopDown'; $fm.WrapContents = $false; $fm.AutoScroll = $true; $fm.BackColor = [DT]::Cartao
     $cM.Controls.Add($fm)
     $G.modos = @()
-    $modos = @(@('Rapido', 'Rápido', '~10 min · triagem rápida'), @('Completo', 'Completo', '~35 min · recomendado para "desliga" e "trava"'), @('PlacaVideo', 'Só placa de vídeo', 'VRAM (PASS/FAIL), VRAM gradual ou estresse'), @('Vigia', 'Modo vigia', 'monitora por horas e pega travamento intermitente'), @('Diagnostico', 'Só diagnóstico', '~2 min · logs, SMART e inventário, sem estresse'), @('Personalizado', 'Personalizado', 'você escolhe os testes e o tempo'))
+    $modos = @(@('Rapido', 'Rápido', '~10 min · triagem rápida'), @('Completo', 'Completo', '~35 min · recomendado para "desliga" e "trava"'), @('PlacaVideo', 'Só placa de vídeo', 'VRAM (PASS/FAIL), VRAM gradual ou estresse'), @('Vigia', 'Modo vigia', 'monitora por horas e pega travamento intermitente'), @('Uso', 'Simular uso', 'horas de navegação, vídeo, escritório, picos e ocioso'), @('Diagnostico', 'Só diagnóstico', '~2 min · logs, SMART e inventário, sem estresse'), @('Personalizado', 'Personalizado', 'você escolhe os testes e o tempo'))
     foreach ($md in $modos) {
         $o = New-Object Opcao; $o.Text = $md[1]; $o.Descricao = $md[2]; $o.Tag = $md[0]; $o.Grupo = 'modo'; $o.Height = 44; $o.Margin = New-Object Windows.Forms.Padding(0, 0, 0, 6)
         $o.Selecionado = ($md[0] -eq 'Completo')
@@ -4241,7 +4574,7 @@ function Show-Gui {
         & $G.trocarVista $true
         & $G.mostrarAba 'a'
         $G.achados.Clear(); $G.log.Clear(); $G.graf.Limpar(); $G.sens.Limpar(); $G.sens.Progresso = 0; $G.sens.Atualizar()
-        $G.topo.Text = ('{0} · {1}' -f (@{ Rapido = 'TESTE RÁPIDO'; Completo = 'TESTE COMPLETO'; PlacaVideo = 'PLACA DE VÍDEO'; Vigia = 'MODO VIGIA'; Diagnostico = 'SÓ DIAGNÓSTICO'; Personalizado = 'PERSONALIZADO' }[$script:Modo]), 'preparando')
+        $G.topo.Text = ('{0} · {1}' -f (@{ Rapido = 'TESTE RÁPIDO'; Completo = 'TESTE COMPLETO'; PlacaVideo = 'PLACA DE VÍDEO'; Vigia = 'MODO VIGIA'; Uso = 'SIMULAR USO'; Diagnostico = 'SÓ DIAGNÓSTICO'; Personalizado = 'PERSONALIZADO' }[$script:Modo]), 'preparando')
         Set-GuiCabecalho 'rodando'
         foreach ($b in $G.menu.Values) { $b.Enabled = ($b.Tag -in 'mon', 'log') }
         $script:Rodando = $true
